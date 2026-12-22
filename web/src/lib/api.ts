@@ -1,3 +1,112 @@
+
+export type QualityControlWindow = "24h" | "7d" | "30d" | "all";
+
+export interface QualityControlReport {
+  window: QualityControlWindow;
+  generated_at: string;
+  summary: {
+    total_bytes: number;
+    total_up_bytes: number;
+    total_down_bytes: number;
+    all_time_inbound_bytes: number;
+    tunnel_bytes: number;
+    direct_bytes: number;
+    tunnel_share_pct: number;
+    direct_share_pct: number;
+    tunnel_inbounds_count: number;
+    direct_inbounds_count: number;
+    enabled_inbounds_count: number;
+    unused_enabled_inbounds_count: number;
+    total_users: number;
+    active_users_total: number;
+    active_users_in_window: number;
+    inactive_users_in_window: number;
+    online_users_now: number;
+    active_connections_now: number;
+    avg_bytes_per_active_user: number;
+  };
+  path_trend: {
+    bucket_ts: string;
+    tunnel_bytes: number;
+    direct_bytes: number;
+    total_bytes: number;
+  }[];
+  nodes: {
+    node_id: string;
+    name: string;
+    status: string;
+    country_code: string | null;
+    active_connections: number;
+    cpu_percent: number;
+    memory_used_bytes: number;
+    inbound_count: number;
+    enabled_inbound_count: number;
+    tunnel_bytes: number;
+    direct_bytes: number;
+    period_bytes: number;
+    total_bytes: number;
+    share_pct: number;
+  }[];
+  locations: {
+    code: string;
+    label: string;
+    tunnel_bytes: number;
+    direct_bytes: number;
+    period_bytes: number;
+    share_pct: number;
+    inbound_count: number;
+  }[];
+  protocols: {
+    label: string;
+    protocol: string;
+    transport: string;
+    period_bytes: number;
+    share_pct: number;
+    inbound_count: number;
+  }[];
+  inbounds: {
+    id: string;
+    node_name: string;
+    tag: string;
+    remark: string;
+    protocol: string;
+    transport: string;
+    location: string;
+    path_type: "tunnel" | "direct";
+    port: number;
+    is_enabled: boolean;
+    period_up_bytes: number;
+    period_down_bytes: number;
+    period_bytes: number;
+    total_bytes: number;
+    share_pct: number;
+  }[];
+  peak_hours: {
+    hour: number;
+    bytes: number;
+    active_user_samples: number;
+  }[];
+  user_tiers: {
+    heavy_count: number;
+    medium_count: number;
+    light_count: number;
+    zero_count: number;
+  };
+  top_users: {
+    username: string;
+    status: string;
+    period_up_bytes: number;
+    period_down_bytes: number;
+    period_bytes: number;
+    total_used_bytes: number;
+    traffic_limit_bytes: number;
+    quota_used_pct: number;
+    ip_limit: number;
+    online: boolean;
+    active_connections: number;
+  }[];
+}
+
 export type AdminRole = "read_only" | "reseller" | "admin" | "super_admin";
 
 export interface AdminView {
@@ -556,6 +665,33 @@ export const proxyApi = {
   deleteRuleSet: (id: string) => apiFetch<void>(`/rule-sets/${id}`, { method: "DELETE" }),
 
   listRoutingRules: () => apiFetch<RoutingRuleRecord[]>("/routing-rules"),
+  getSmartIranRouting: () =>
+    apiFetch<{
+      enabled: boolean;
+      block_ads: boolean;
+      block_security: boolean;
+      block_ir_domains: boolean;
+      block_ir_ips: boolean;
+      repo_url: string;
+      rule_sets: { tag: string; installed: boolean; rule_count: number; updated_at: string | null }[];
+    }>("/routing/smart-iran"),
+  updateSmartIranRouting: (req: {
+    enabled: boolean;
+    block_ads: boolean;
+    block_security: boolean;
+    block_ir_domains: boolean;
+    block_ir_ips: boolean;
+    refresh_rules?: boolean;
+  }) =>
+    apiFetch<{
+      enabled: boolean;
+      block_ads: boolean;
+      block_security: boolean;
+      block_ir_domains: boolean;
+      block_ir_ips: boolean;
+      repo_url: string;
+      rule_sets: { tag: string; installed: boolean; rule_count: number; updated_at: string | null }[];
+    }>("/routing/smart-iran", { method: "POST", body: JSON.stringify(req) }),
   createRoutingRule: (req: {
     priority: number;
     name: string;
@@ -775,6 +911,8 @@ export const opsApi = {
       `/traffic/rollups?entity_type=${encodeURIComponent(entityType)}&resolution=${encodeURIComponent(resolution)}&limit=${limit}`,
     ),
   trafficSummary: () => apiFetch<TrafficSummaryResponse>("/traffic/summary"),
+  qualityControlReport: (window: QualityControlWindow = "7d") =>
+    apiFetch<QualityControlReport>(`/traffic/quality-control?window=${encodeURIComponent(window)}`),
   applyFirewall: () =>
     apiFetch<FirewallApplyResponse>("/firewall/apply", { method: "POST" }),
 
@@ -824,6 +962,69 @@ export const opsApi = {
     lon?: number | null;
   }) => apiFetch<NodeRecord>("/nodes", { method: "POST", body: JSON.stringify(req) }),
   deleteNode: (id: string) => apiFetch<void>(`/nodes/${id}`, { method: "DELETE" }),
+  autoInstallNode: (req: {
+    name: string;
+    host: string;
+    ssh_port: number;
+    ssh_username: string;
+    ssh_password: string;
+    api_port: number;
+    tags: string[];
+    country_code?: string | null;
+    lat?: number | null;
+    lon?: number | null;
+    controller_url: string;
+  }) =>
+    apiFetch<{ success: boolean; node: NodeRecord; message: string; log: string }>(
+      "/nodes/auto-install",
+      { method: "POST", body: JSON.stringify(req) },
+    ),
+  updateNode: (
+    id: string,
+    req: {
+      name: string;
+      address: string;
+      api_port: number;
+      tags: string[];
+      country_code?: string | null;
+      lat?: number | null;
+      lon?: number | null;
+    },
+  ) => apiFetch<NodeRecord>(`/nodes/${id}`, { method: "PUT", body: JSON.stringify(req) }),
+  listTunnels: () =>
+    apiFetch<
+      {
+        id: string;
+        name: string;
+        source_node_id: string;
+        source_node_name: string;
+        target_node_id: string;
+        target_node_name: string;
+        method: string;
+        listen_port: number;
+        target_port: number;
+        transport: string;
+        status: string;
+        latency_ms: number | null;
+        last_error: string | null;
+        diagnostic_hint: string | null;
+        config_preview: string;
+        last_tested_at: string | null;
+        created_at: string;
+        updated_at: string;
+      }[]
+    >("/tunnels"),
+  createTunnel: (req: {
+    name?: string;
+    source_node_id: string;
+    target_node_id: string;
+    method: string;
+    listen_port: number;
+    target_port: number;
+    transport: string;
+  }) => apiFetch<any>("/tunnels", { method: "POST", body: JSON.stringify(req) }),
+  retryTunnel: (id: string) => apiFetch<any>(`/tunnels/${id}/retry`, { method: "POST" }),
+  deleteTunnel: (id: string) => apiFetch<void>(`/tunnels/${id}`, { method: "DELETE" }),
 
   traceRoute: (req: { domain?: string | null; ip?: string | null; protocol?: string | null }) =>
     apiFetch<RouteTraceResponse>("/diagnostics/route-trace", {
@@ -1004,4 +1205,61 @@ export const systemApi = {
       body: JSON.stringify({ source_panel, payload_json }),
     }),
   version: () => apiFetch<SystemVersionResponse>("/system/version"),
+  githubStars: () => apiFetch<{ repo: string; url: string; stars: number }>("/system/github-stars"),
+  getIpLimitPolicy: () =>
+    apiFetch<{
+      enabled: boolean;
+      default_ip_limit: number;
+      min_active_traffic_mb: number;
+      detection_window_secs: number;
+      action: "temp_ban" | "sub_notice" | "both";
+      ban_minutes: number;
+      cooldown_minutes: number;
+      sub_notice_text: string;
+    }>("/system/ip-limit-policy"),
+  updateIpLimitPolicy: (req: {
+    enabled: boolean;
+    default_ip_limit: number;
+    min_active_traffic_mb: number;
+    detection_window_secs: number;
+    action: "temp_ban" | "sub_notice" | "both";
+    ban_minutes: number;
+    cooldown_minutes: number;
+    sub_notice_text: string;
+  }) =>
+    apiFetch<{
+      enabled: boolean;
+      default_ip_limit: number;
+      min_active_traffic_mb: number;
+      detection_window_secs: number;
+      action: "temp_ban" | "sub_notice" | "both";
+      ban_minutes: number;
+      cooldown_minutes: number;
+      sub_notice_text: string;
+    }>("/system/ip-limit-policy", { method: "PUT", body: JSON.stringify(req) }),
+  zurvanReleases: (refresh = false) =>
+    apiFetch<{
+      panel_version: string;
+      core_version: string;
+      repo_url?: string;
+      latest_tag?: string | null;
+      update_available?: boolean;
+      fetched_at?: string;
+      target_arch: string;
+      binary_path: string;
+      has_local_backup: boolean;
+      releases: {
+        tag: string;
+        name: string;
+        published_at: string;
+        prerelease: boolean;
+        asset_name: string;
+        download_url: string;
+      }[];
+    }>(refresh ? "/system/zurvan-releases?refresh=true" : "/system/zurvan-releases"),
+  zurvanSwitch: (tag: string, download_url?: string) =>
+    apiFetch<{ success: boolean; previous_version: string; new_version: string; message: string }>(
+      "/system/zurvan-switch",
+      { method: "POST", body: JSON.stringify({ tag, download_url }) },
+    ),
 };

@@ -85,7 +85,90 @@ fn extract_conn_id(conn: &Value) -> Option<u64> {
         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
 }
 
+#[derive(Default)]
+struct IpGuardState {
+    // username -> (ip -> (last_seen, peak_bytes_in_window))
+    ip_bytes: HashMap<String, HashMap<String, (std::time::Instant, u64)>>,
+    // username -> (banned_until, user_id, was_suspended)
+    temp_bans: HashMap<String, (std::time::Instant, uuid::Uuid, bool)>,
+    // username -> cooldown_until (prevents rapid re-ban flapping)
+    cooldowns: HashMap<String, std::time::Instant>,
+}
+
+static IP_GUARD: std::sync::OnceLock<std::sync::Mutex<IpGuardState>> = std::sync::OnceLock::new();
+
+pub fn ip_limit_ban_remaining_mins(username: &str) -> Option<u64> {
+    let guard = IP_GUARD.get_or_init(|| std::sync::Mutex::new(IpGuardState::default()));
+    let lock = guard.lock().ok()?;
+    let (until, _, _) = lock.temp_bans.get(username)?;
+    let now = std::time::Instant::now();
+    if *until <= now {
+        return None;
+    }
+    let secs = until.duration_since(now).as_secs();
+    Some(((secs + 59) / 60).max(1))
+}
+
+fn extract_conn_bytes(conn: &Value) -> u64 {
+    let up = conn
+        .get("upload")
+        .or_else(|| conn.get("bytes_up"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let down = conn
+        .get("download")
+        .or_else(|| conn.get("bytes_down"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    up.saturating_add(down)
+}
+
 async fn enforce_ip_limits(db: &Database, zurvan: &ZurvanBridge, events: &EventBus) {
+    let policy = match db.get_setting_raw("ip_limit_policy").await {
+        Ok(Some(raw)) => serde_json::from_str::<crate::routes::system::IpLimitPolicy>(&raw)
+            .unwrap_or_default(),
+        _ => crate::routes::system::IpLimitPolicy::default(),
+    };
+
+    let now = std::time::Instant::now();
+
+    // 1. Always process expired temporary bans (auto-unban + start cooldown)
+    let expired: Vec<(String, uuid::Uuid, bool)> = {
+        let guard = IP_GUARD.get_or_init(|| std::sync::Mutex::new(IpGuardState::default()));
+        let mut lock = guard.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        lock.temp_bans.retain(|uname, (until, uid, was_suspended)| {
+            if *until <= now {
+                out.push((uname.clone(), *uid, *was_suspended));
+                false
+            } else {
+                true
+            }
+        });
+        let cd = Duration::from_secs(policy.cooldown_minutes.max(1) * 60);
+        for (uname, _, _) in &out {
+            lock.cooldowns.insert(uname.clone(), now + cd);
+            lock.ip_bytes.remove(uname);
+        }
+        lock.cooldowns.retain(|_, until| *until > now);
+        out
+    };
+
+    for (uname, uid, was_suspended) in expired {
+        if was_suspended {
+            let _ = db.update_user_status(uid, "active").await;
+        }
+        events.publish_alert(
+            AlertSeverity::Info,
+            "IP Limit Ban Lifted",
+            format!("Temporary IP limit restriction expired for '{uname}'; access restored"),
+        );
+    }
+
+    if !policy.enabled {
+        return;
+    }
+
     let Ok(envelope) = zurvan.api.list_connections().await else {
         return;
     };
@@ -95,56 +178,106 @@ async fn enforce_ip_limits(db: &Database, zurvan: &ZurvanBridge, events: &EventB
     let Ok(users) = db.list_users().await else {
         return;
     };
-    let limits: HashMap<String, usize> = users
-        .into_iter()
-        .filter(|u| u.ip_limit > 0)
-        .filter_map(|u| usize::try_from(u.ip_limit).ok().map(|lim| (u.username, lim)))
-        .collect();
-    if limits.is_empty() {
-        return;
-    }
 
-    let mut seen_ips: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut excess_sessions: HashMap<String, Vec<u64>> = HashMap::new();
+    let min_bytes = policy.min_active_traffic_mb.saturating_mul(1024 * 1024);
+    let window = Duration::from_secs(policy.detection_window_secs.max(30));
 
+    // Aggregate current live bytes per (user, ip) and session IDs
+    let mut live_ip_bytes: HashMap<String, HashMap<String, u64>> = HashMap::new();
+    let mut user_sessions: HashMap<String, Vec<u64>> = HashMap::new();
     for conn in &envelope.connections {
         let Some(username) = extract_conn_user(conn) else {
-            continue;
-        };
-        let Some(&limit) = limits.get(username) else {
             continue;
         };
         let Some(ip) = extract_conn_ip(conn) else {
             continue;
         };
-        let entry = seen_ips.entry(username.to_owned()).or_default();
-        if entry.contains(&ip) {
-            continue;
-        }
-        if entry.len() < limit {
-            entry.insert(ip);
-        } else if let Some(sid) = extract_conn_id(conn) {
-            excess_sessions.entry(username.to_owned()).or_default().push(sid);
+        let b = extract_conn_bytes(conn);
+        let entry = live_ip_bytes
+            .entry(username.to_owned())
+            .or_default()
+            .entry(ip)
+            .or_insert(0);
+        *entry = entry.saturating_add(b);
+        if let Some(sid) = extract_conn_id(conn) {
+            user_sessions.entry(username.to_owned()).or_default().push(sid);
         }
     }
 
-    for (username, session_ids) in excess_sessions {
-        let limit = limits.get(&username).copied().unwrap_or(0);
-        let mut killed = 0usize;
-        for sid in session_ids {
-            if zurvan.api.kill_session(sid).await.is_ok() {
-                killed += 1;
+    // Detect genuine simultaneous multi-IP abuse (ignoring idle/low-traffic IPs & cooldowns)
+    let mut violations: Vec<(String, uuid::Uuid, usize, usize)> = Vec::new();
+    {
+        let guard = IP_GUARD.get_or_init(|| std::sync::Mutex::new(IpGuardState::default()));
+        let mut lock = guard.lock().unwrap_or_else(|e| e.into_inner());
+
+        for (uname, ip_map) in &live_ip_bytes {
+            let tracked = lock.ip_bytes.entry(uname.clone()).or_default();
+            tracked.retain(|_, (seen, _)| now.duration_since(*seen) <= window);
+            for (ip, &bytes) in ip_map {
+                let rec = tracked.entry(ip.clone()).or_insert((now, 0));
+                rec.0 = now;
+                if bytes > rec.1 {
+                    rec.1 = bytes;
+                }
             }
         }
-        if killed > 0 {
-            events.publish_alert(
-                AlertSeverity::Warning,
-                "IP Limit Exceeded",
-                format!(
-                    "Terminated {killed} excess session(s) for user '{username}' (concurrent IP limit: {limit})"
-                ),
-            );
+
+        for u in &users {
+            if u.status != "active" {
+                continue;
+            }
+            let effective_limit = if u.ip_limit > 0 {
+                u.ip_limit as usize
+            } else if policy.default_ip_limit > 0 {
+                policy.default_ip_limit as usize
+            } else {
+                continue;
+            };
+            if lock.temp_bans.contains_key(&u.username) || lock.cooldowns.contains_key(&u.username) {
+                continue;
+            }
+            let active_heavy_ips = lock
+                .ip_bytes
+                .get(&u.username)
+                .map(|m| {
+                    m.values()
+                        .filter(|(seen, bytes)| {
+                            now.duration_since(*seen) <= window && *bytes >= min_bytes
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+
+            if active_heavy_ips > effective_limit {
+                let should_suspend = policy.action == "temp_ban" || policy.action == "both";
+                let ban_until = now + Duration::from_secs(policy.ban_minutes.max(1) * 60);
+                lock.temp_bans
+                    .insert(u.username.clone(), (ban_until, u.id, should_suspend));
+                violations.push((u.username.clone(), u.id, active_heavy_ips, effective_limit));
+            }
         }
+    }
+
+    let should_suspend = policy.action == "temp_ban" || policy.action == "both";
+    for (uname, uid, active_cnt, limit) in violations {
+        if should_suspend {
+            if let Some(sids) = user_sessions.get(&uname) {
+                for &sid in sids {
+                    let _ = zurvan.api.kill_session(sid).await;
+                }
+            }
+            let _ = db.update_user_status(uid, "limited").await;
+            let _ = zurvan.api.remove_user(&uname).await;
+        }
+        events.publish_alert(
+            AlertSeverity::Warning,
+            "Smart IP Limit Enforced",
+            format!(
+                "User '{uname}' had {active_cnt} active IPs (>= {} MB each, limit {limit}); restricted for {} min(s)",
+                policy.min_active_traffic_mb,
+                policy.ban_minutes
+            ),
+        );
     }
 }
 

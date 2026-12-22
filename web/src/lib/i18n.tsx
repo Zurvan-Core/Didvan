@@ -6,6 +6,8 @@ export type Locale = "en" | "fa" | "ru" | "zh";
 const DICTIONARIES: Record<Locale, Record<string, string>> = {
   en: {
     "nav.overview": "Overview",
+    "nav.overviewDashboard": "Live Overview",
+    "nav.qualityControl": "Quality Control",
     "nav.zurvan": "Zurvan Core",
     "nav.zurvanConfigs": "Zurvan Configs",
     "nav.telemetry": "Telemetry & Logs",
@@ -201,6 +203,8 @@ const DICTIONARIES: Record<Locale, Record<string, string>> = {
   },
   fa: {
     "nav.overview": "نمای کلی",
+    "nav.overviewDashboard": "داشبورد زنده",
+    "nav.qualityControl": "کنترل کیفی",
     "nav.zurvan": "هسته زروان",
     "nav.zurvanConfigs": "تنظیمات زروان",
     "nav.telemetry": "تله‌متری و لاگ‌ها",
@@ -386,6 +390,8 @@ const DICTIONARIES: Record<Locale, Record<string, string>> = {
   },
   ru: {
     "nav.overview": "Обзор",
+    "nav.overviewDashboard": "Панель",
+    "nav.qualityControl": "Контроль качества",
     "nav.zurvan": "Ядро Zurvan",
     "nav.zurvanConfigs": "Конфиги Zurvan",
     "nav.telemetry": "Телеметрия и логи",
@@ -417,6 +423,8 @@ const DICTIONARIES: Record<Locale, Record<string, string>> = {
   },
   zh: {
     "nav.overview": "概览",
+    "nav.overviewDashboard": "实时概览",
+    "nav.qualityControl": "质量控制",
     "nav.zurvan": "Zurvan 核心",
     "nav.zurvanConfigs": "Zurvan 配置",
     "nav.telemetry": "遥测与日志",

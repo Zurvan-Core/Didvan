@@ -22,6 +22,49 @@ export function RoutingPage() {
 
   const { data: inbounds } = useQuery({ queryKey: ["inbounds"], queryFn: proxyApi.listInbounds });
   const { data: outbounds } = useQuery({ queryKey: ["outbounds"], queryFn: proxyApi.listOutbounds });
+  const { locale } = useI18n();
+  const isFa = locale === "fa";
+  const { data: smartIran, refetch: refetchSmartIran } = useQuery({
+    queryKey: ["smart-iran-routing"],
+    queryFn: proxyApi.getSmartIranRouting,
+  });
+  const [smartBusy, setSmartBusy] = useState(false);
+
+  const applySmartIran = async (patch: {
+    enabled: boolean;
+    block_ads?: boolean;
+    block_security?: boolean;
+    block_ir_domains?: boolean;
+    block_ir_ips?: boolean;
+    refresh_rules?: boolean;
+  }) => {
+    setSmartBusy(true);
+    try {
+      await proxyApi.updateSmartIranRouting({
+        enabled: patch.enabled,
+        block_ads: patch.block_ads ?? (smartIran?.block_ads ?? true),
+        block_security: patch.block_security ?? (smartIran?.block_security ?? true),
+        block_ir_domains: patch.block_ir_domains ?? (smartIran?.block_ir_domains ?? false),
+        block_ir_ips: patch.block_ir_ips ?? (smartIran?.block_ir_ips ?? false),
+        refresh_rules: patch.refresh_rules ?? false,
+      });
+      toast.success(
+        patch.refresh_rules
+          ? isFa ? "لیست‌های مسیریابی هوشمند بروزرسانی و اعمال شد" : "Smart routing lists updated and reloaded"
+          : patch.enabled
+            ? isFa ? "مسیریابی هوشمند فعال شد" : "Smart routing enabled"
+            : isFa ? "مسیریابی هوشمند غیرفعال شد" : "Smart routing disabled",
+      );
+      void refetchSmartIran();
+      void refetchRules();
+      void refetchRuleSets();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Smart routing update failed");
+    } finally {
+      setSmartBusy(false);
+    }
+  };
+
   const { data: rules, refetch: refetchRules } = useQuery({
     queryKey: ["routing-rules"],
     queryFn: proxyApi.listRoutingRules,
@@ -281,6 +324,113 @@ export function RoutingPage() {
             transition={{ duration: 0.18, ease: EASE_OUT }}
             className="grid grid-cols-1 lg:grid-cols-12 gap-4"
           >
+            <div className="lg:col-span-12">
+      <Card className="p-4 space-y-3 border border-[#007BB5]/30">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-[#FDFDFD]">
+                {isFa ? "مسیریابی هوشمند" : "Smart Routing"}
+              </h2>
+              <Badge tone={smartIran?.enabled ? "blue" : "grey"}>
+                {smartIran?.enabled
+                  ? isFa ? "فعال" : "Active"
+                  : isFa ? "غیرفعال" : "Disabled"}
+              </Badge>
+            </div>
+            <p className="text-xs text-[#FDFDFD]/60">
+              {isFa
+                ? "بلاک خودکار تبلیغات، بدافزار و فیشینگ و مدیریت دامنه‌ها و آی‌پی‌های ایران"
+                : "Auto-managed ads, security, and Iran domain/IP routing rules"}
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={smartBusy}
+              onClick={() => void applySmartIran({ enabled: smartIran?.enabled ?? true, refresh_rules: true })}
+            >
+              {smartBusy
+                ? isFa ? "در حال بروزرسانی..." : "Updating..."
+                : isFa ? "آپدیت از GitHub" : "Sync GitHub Rules"}
+            </Button>
+            <Switch
+              checked={Boolean(smartIran?.enabled)}
+              disabled={smartBusy}
+              onCheckedChange={(checked) =>
+                void applySmartIran({
+                  enabled: checked,
+                  block_ads: checked ? (smartIran?.block_ads || true) : false,
+                  block_security: checked ? (smartIran?.block_security || true) : false,
+                })
+              }
+            />
+          </div>
+        </div>
+
+        {smartIran && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-[#6E6E6E]/20">
+            <div className="flex items-center justify-between rounded-lg bg-[#161616] px-3 py-2 text-xs">
+              <div>
+                <div className="font-medium text-[#FDFDFD]">{isFa ? "بلاک تبلیغات" : "Block Ads"}</div>
+                <div className="text-[10px] font-mono text-[#6E6E6E]">
+                  iran-ads · {smartIran.rule_sets.find((r) => r.tag === "iran-ads")?.rule_count ?? 0}
+                </div>
+              </div>
+              <Switch
+                size="sm"
+                checked={smartIran.block_ads}
+                disabled={smartBusy}
+                onCheckedChange={(v) => void applySmartIran({ enabled: true, block_ads: v })}
+              />
+            </div>
+            <div className="flex items-center justify-between rounded-lg bg-[#161616] px-3 py-2 text-xs">
+              <div>
+                <div className="font-medium text-[#FDFDFD]">{isFa ? "بلاک بدافزار و فیشینگ" : "Block Malware/Phishing"}</div>
+                <div className="text-[10px] font-mono text-[#6E6E6E]">
+                  iran-security · {smartIran.rule_sets.find((r) => r.tag === "iran-security")?.rule_count ?? 0}
+                </div>
+              </div>
+              <Switch
+                size="sm"
+                checked={smartIran.block_security}
+                disabled={smartBusy}
+                onCheckedChange={(v) => void applySmartIran({ enabled: true, block_security: v })}
+              />
+            </div>
+            <div className="flex items-center justify-between rounded-lg bg-[#161616] px-3 py-2 text-xs">
+              <div>
+                <div className="font-medium text-[#FDFDFD]">{isFa ? "بلاک دامنه‌های ایران" : "Block IR Domains"}</div>
+                <div className="text-[10px] font-mono text-[#6E6E6E]">
+                  iran-ir-domains · {smartIran.rule_sets.find((r) => r.tag === "iran-ir-domains")?.rule_count ?? 0}
+                </div>
+              </div>
+              <Switch
+                size="sm"
+                checked={smartIran.block_ir_domains}
+                disabled={smartBusy}
+                onCheckedChange={(v) => void applySmartIran({ enabled: true, block_ir_domains: v })}
+              />
+            </div>
+            <div className="flex items-center justify-between rounded-lg bg-[#161616] px-3 py-2 text-xs">
+              <div>
+                <div className="font-medium text-[#FDFDFD]">{isFa ? "بلاک آی‌پی‌های ایران" : "Block IR IPs"}</div>
+                <div className="text-[10px] font-mono text-[#6E6E6E]">
+                  iran-ir-ips · {smartIran.rule_sets.find((r) => r.tag === "iran-ir-ips")?.rule_count ?? 0}
+                </div>
+              </div>
+              <Switch
+                size="sm"
+                checked={smartIran.block_ir_ips}
+                disabled={smartBusy}
+                onCheckedChange={(v) => void applySmartIran({ enabled: true, block_ir_ips: v })}
+              />
+            </div>
+          </div>
+        )}
+      </Card>
+            </div>
             <Card className="lg:col-span-6 p-5 space-y-4">
               <div className="text-sm font-medium">Add Routing Rule</div>
               <form onSubmit={handleCreateRule} className="space-y-3">

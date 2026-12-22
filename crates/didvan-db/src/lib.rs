@@ -97,6 +97,274 @@ impl Database {
         &self.pool
     }
 
+    pub async fn get_setting_raw(&self, key: &str) -> Result<Option<String>, DbError> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value_json FROM settings WHERE key = ?1")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(v,)| v))
+    }
+
+    pub async fn set_setting_raw(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_node_fields(
+        &self,
+        id: uuid::Uuid,
+        name: &str,
+        address: &str,
+        api_port: u16,
+        tags_json: &str,
+        country_code: Option<&str>,
+        lat: Option<f64>,
+        lon: Option<f64>,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            "UPDATE nodes SET name = ?1, address = ?2, api_port = ?3, tags_json = ?4,              country_code = COALESCE(?5, country_code), lat = COALESCE(?6, lat), lon = COALESCE(?7, lon)              WHERE id = ?8",
+        )
+        .bind(name)
+        .bind(address)
+        .bind(i32::from(api_port))
+        .bind(tags_json)
+        .bind(country_code)
+        .bind(lat)
+        .bind(lon)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_smart_tunnels_raw(
+        &self,
+    ) -> Result<
+        Vec<(
+            String, String, String, String, String, i64, i64, String, String,
+            Option<i64>, Option<String>, Option<String>, String, Option<String>, String, String,
+        )>,
+        DbError,
+    > {
+        let rows = sqlx::query_as(
+            "SELECT id, name, source_node_id, target_node_id, method, listen_port, target_port,              transport, status, latency_ms, last_error, diagnostic_hint, config_preview,              last_tested_at, created_at, updated_at FROM smart_tunnels ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_smart_tunnel(
+        &self,
+        id: &str,
+        name: &str,
+        source_node_id: &str,
+        target_node_id: &str,
+        method: &str,
+        listen_port: i32,
+        target_port: i32,
+        transport: &str,
+        status: &str,
+        latency_ms: Option<i64>,
+        last_error: Option<&str>,
+        diagnostic_hint: Option<&str>,
+        config_preview: &str,
+        now_ts: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO smart_tunnels (id, name, source_node_id, target_node_id, method,              listen_port, target_port, transport, status, latency_ms, last_error, diagnostic_hint,              config_preview, last_tested_at, created_at, updated_at)              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?14)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(source_node_id)
+        .bind(target_node_id)
+        .bind(method)
+        .bind(listen_port)
+        .bind(target_port)
+        .bind(transport)
+        .bind(status)
+        .bind(latency_ms)
+        .bind(last_error)
+        .bind(diagnostic_hint)
+        .bind(config_preview)
+        .bind(now_ts)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_smart_tunnel_status(
+        &self,
+        id: &str,
+        status: &str,
+        latency_ms: Option<i64>,
+        last_error: Option<&str>,
+        diagnostic_hint: Option<&str>,
+        now_ts: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE smart_tunnels SET status = ?1, latency_ms = ?2, last_error = ?3,              diagnostic_hint = ?4, last_tested_at = ?5, updated_at = ?5 WHERE id = ?6",
+        )
+        .bind(status)
+        .bind(latency_ms)
+        .bind(last_error)
+        .bind(diagnostic_hint)
+        .bind(now_ts)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_smart_tunnel(&self, id: &str) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM smart_tunnels WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_smart_rule_set(
+        &self,
+        tag: &str,
+        local_path: &str,
+        rule_count: i64,
+        now_ts: &str,
+    ) -> Result<(), DbError> {
+        let existing: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM rule_sets WHERE tag = ?1")
+                .bind(tag)
+                .fetch_optional(&self.pool)
+                .await?;
+        if existing.is_some() {
+            sqlx::query(
+                "UPDATE rule_sets SET local_path = ?1, format = 'zrs', rule_count = ?2, updated_at = ?3 WHERE tag = ?4",
+            )
+            .bind(local_path)
+            .bind(rule_count)
+            .bind(now_ts)
+            .bind(tag)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO rule_sets (id, tag, source_type, source_url, local_path, format, rule_count, updated_at)                  VALUES (?1, ?2, 'local', NULL, ?3, 'zrs', ?4, ?5)",
+            )
+            .bind(id)
+            .bind(tag)
+            .bind(local_path)
+            .bind(rule_count)
+            .bind(now_ts)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn upsert_smart_routing_rule(
+        &self,
+        node_id: uuid::Uuid,
+        priority: i32,
+        name: &str,
+        match_json: &str,
+        outbound_tag: &str,
+        is_enabled: bool,
+        now_ts: &str,
+    ) -> Result<(), DbError> {
+        let enabled_i: i32 = if is_enabled { 1 } else { 0 };
+        let existing: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM routing_rules WHERE name = ?1")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some((id,)) = existing {
+            sqlx::query(
+                "UPDATE routing_rules SET priority = ?1, match_json = ?2, outbound_tag = ?3, is_enabled = ?4 WHERE id = ?5",
+            )
+            .bind(priority)
+            .bind(match_json)
+            .bind(outbound_tag)
+            .bind(enabled_i)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO routing_rules (id, node_id, priority, name, match_json, outbound_tag, is_enabled, created_at)                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .bind(id)
+            .bind(node_id.to_string())
+            .bind(priority)
+            .bind(name)
+            .bind(match_json)
+            .bind(outbound_tag)
+            .bind(enabled_i)
+            .bind(now_ts)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn list_raw_traffic_rollups(
+        &self,
+        entity_type: Option<&str>,
+        resolution: &str,
+        cutoff_ts: Option<&str>,
+    ) -> Result<Vec<(String, String, String, i64, i64)>, DbError> {
+        let rows: Vec<(String, String, String, i64, i64)> = match (entity_type, cutoff_ts) {
+            (Some(et), Some(cutoff)) => {
+                sqlx::query_as(
+                    "SELECT entity_type, entity_id, bucket_ts, bytes_up, bytes_down FROM traffic_rollups                      WHERE entity_type = ?1 AND resolution = ?2 AND bucket_ts >= ?3                      ORDER BY bucket_ts ASC",
+                )
+                .bind(et)
+                .bind(resolution)
+                .bind(cutoff)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (Some(et), None) => {
+                sqlx::query_as(
+                    "SELECT entity_type, entity_id, bucket_ts, bytes_up, bytes_down FROM traffic_rollups                      WHERE entity_type = ?1 AND resolution = ?2                      ORDER BY bucket_ts ASC",
+                )
+                .bind(et)
+                .bind(resolution)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, Some(cutoff)) => {
+                sqlx::query_as(
+                    "SELECT entity_type, entity_id, bucket_ts, bytes_up, bytes_down FROM traffic_rollups                      WHERE resolution = ?1 AND bucket_ts >= ?2                      ORDER BY bucket_ts ASC",
+                )
+                .bind(resolution)
+                .bind(cutoff)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, None) => {
+                sqlx::query_as(
+                    "SELECT entity_type, entity_id, bucket_ts, bytes_up, bytes_down FROM traffic_rollups                      WHERE resolution = ?1                      ORDER BY bucket_ts ASC",
+                )
+                .bind(resolution)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        Ok(rows)
+    }
+
     pub async fn count_admins(&self) -> Result<i64, DbError> {
         let row = sqlx::query("SELECT COUNT(*) as cnt FROM admins")
             .fetch_one(&self.pool)

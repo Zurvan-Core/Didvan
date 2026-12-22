@@ -439,7 +439,71 @@ pub async fn list_nodes(
             }
         }
     }
+    // Fallback: if a remote node has 0 reported traffic_up/down, aggregate its inbounds traffic_used_bytes
+    if let Ok(inbounds) = state.db.list_inbounds().await {
+        for node in &mut nodes {
+            if node.traffic_up_bytes == 0 && node.traffic_down_bytes == 0 {
+                let ib_sum: u64 = inbounds
+                    .iter()
+                    .filter(|ib| ib.node_id == node.id)
+                    .map(|ib| ib.traffic_used_bytes.max(0) as u64)
+                    .sum();
+                if ib_sum > 0 {
+                    node.traffic_down_bytes = ib_sum;
+                }
+            }
+        }
+    }
     Ok(Json(nodes))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct UpdateNodeRequest {
+    pub name: String,
+    pub address: String,
+    pub api_port: u16,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub country_code: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+}
+
+pub async fn update_node(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateNodeRequest>,
+) -> Result<Json<NodeRecord>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let name = req.name.trim();
+    let address = req.address.trim();
+    if name.is_empty() || address.is_empty() {
+        return Err(ApiError::BadRequest("name and address are required".to_owned()));
+    }
+    let tags_json = serde_json::to_string(&req.tags).unwrap_or_else(|_| "[]".to_owned());
+    let updated = state
+        .db
+        .update_node_fields(
+            id,
+            name,
+            address,
+            req.api_port,
+            &tags_json,
+            req.country_code.as_deref(),
+            req.lat,
+            req.lon,
+        )
+        .await?;
+    if !updated {
+        return Err(ApiError::NotFound("node not found".to_owned()));
+    }
+    let nodes = state.db.list_nodes().await?;
+    let node = nodes
+        .into_iter()
+        .find(|n| n.id == id)
+        .ok_or_else(|| ApiError::NotFound("node not found".to_owned()))?;
+    Ok(Json(node))
 }
 
 pub async fn create_node(
@@ -1051,4 +1115,362 @@ pub async fn prometheus_metrics(State(state): State<AppState>) -> Response {
         HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
     resp
+}
+
+
+#[derive(Debug, Deserialize)]
+pub struct AutoInstallNodeRequest {
+    pub name: String,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default = "default_ssh_user")]
+    pub ssh_username: String,
+    pub ssh_password: String,
+    #[serde(default = "default_agent_api_port")]
+    pub api_port: u16,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub country_code: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub controller_url: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct AutoInstallNodeResponse {
+    pub success: bool,
+    pub node: NodeRecord,
+    pub message: String,
+    pub log: String,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+fn default_ssh_user() -> String {
+    "root".to_owned()
+}
+fn default_agent_api_port() -> u16 {
+    9090
+}
+
+fn is_safe_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+}
+
+fn is_safe_url(s: &str) -> bool {
+    (s.starts_with("http://") || s.starts_with("https://"))
+        && s.len() <= 256
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '-' | '_' | ':' | '/' | '?' | '=' | '&')
+        })
+}
+
+pub async fn auto_install_node(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<AutoInstallNodeRequest>,
+) -> Result<(StatusCode, Json<AutoInstallNodeResponse>), ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let name = req.name.trim().to_owned();
+    let host = req.host.trim().to_owned();
+    let ssh_user = req.ssh_username.trim().to_owned();
+    let controller_url = req
+        .controller_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .ok_or_else(|| ApiError::BadRequest("controller_url is required".to_owned()))?;
+
+    if !is_safe_token(&name) {
+        return Err(ApiError::BadRequest(
+            "Node name may only contain letters, digits, '-', '_', '.'".to_owned(),
+        ));
+    }
+    if !is_safe_token(&host) {
+        return Err(ApiError::BadRequest("Invalid server IP or hostname".to_owned()));
+    }
+    if !is_safe_token(&ssh_user) {
+        return Err(ApiError::BadRequest("Invalid SSH username".to_owned()));
+    }
+    if req.ssh_password.is_empty() {
+        return Err(ApiError::BadRequest("SSH password is required".to_owned()));
+    }
+    if req.ssh_port == 0 || req.api_port == 0 {
+        return Err(ApiError::BadRequest("Ports must be between 1 and 65535".to_owned()));
+    }
+    if !is_safe_url(&controller_url) {
+        return Err(ApiError::BadRequest("Invalid controller URL".to_owned()));
+    }
+
+    // Create a dedicated scoped API key for this edge node's didvan-agent
+    let raw_secret = password::generate_token();
+    let raw_token = format!("dv_live_{raw_secret}");
+    let prefix: String = raw_token.chars().take(14).collect();
+    let hash = password::sha256_hex(&raw_token);
+    let key_name = format!("auto-node-{name}");
+    let created_key = state
+        .db
+        .create_api_key(&key_name, &prefix, &hash, "full_admin", Some(auth.admin.id))
+        .await?;
+
+    // Build remote installer script (runs cleanly on Ubuntu/Debian amd64/arm64)
+    let remote_script = format!(
+        r#"set -euo pipefail
+echo "[1/5] Checking architecture & tools..."
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) ASSET_ARCH="amd64" ;;
+  aarch64|arm64) ASSET_ARCH="arm64" ;;
+  *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+esac
+if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl tar ca-certificates >/dev/null
+  fi
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "[2/5] Downloading latest Zurvan Core ($ASSET_ARCH)..."
+Z_URL="$(curl -fsSL -H 'User-Agent: Didvan-Installer' 'https://api.github.com/repos/Zurvan-Core/Zurvan/releases/latest' | grep -oE 'https://github\.com/Zurvan-Core/Zurvan/releases/download/[^"]*/zurvan-linux-'"$ASSET_ARCH"'\.tar\.gz' | head -n 1 || true)"
+if [ -z "$Z_URL" ]; then
+  Z_URL="https://github.com/Zurvan-Core/Zurvan/releases/latest/download/zurvan-linux-$ASSET_ARCH.tar.gz"
+fi
+curl -fsSL -o "$TMP_DIR/zurvan.tar.gz" "$Z_URL"
+tar -xzf "$TMP_DIR/zurvan.tar.gz" -C "$TMP_DIR"
+Z_BIN="$(find "$TMP_DIR" -maxdepth 3 -type f -name 'zurvan' | head -n 1)"
+[ -n "$Z_BIN" ] || {{ echo "zurvan binary not found in archive"; exit 1; }}
+install -m 0755 "$Z_BIN" /usr/local/bin/zurvan
+
+echo "[3/5] Downloading latest Didvan Agent ($ASSET_ARCH)..."
+D_URL="https://github.com/Zurvan-Core/Didvan/releases/latest/download/didvan-linux-$ASSET_ARCH.tar.gz"
+curl -fsSL -o "$TMP_DIR/didvan.tar.gz" "$D_URL"
+mkdir -p "$TMP_DIR/didvan"
+tar -xzf "$TMP_DIR/didvan.tar.gz" -C "$TMP_DIR/didvan"
+A_BIN="$(find "$TMP_DIR/didvan" -maxdepth 3 -type f -name 'didvan-agent' | head -n 1)"
+[ -n "$A_BIN" ] || {{ echo "didvan-agent binary not found in archive"; exit 1; }}
+install -m 0755 "$A_BIN" /usr/local/bin/didvan-agent
+
+echo "[4/5] Configuring systemd services..."
+mkdir -p /etc/didvan-edge
+if [ ! -f /etc/didvan-edge/zurvan.toml ]; then
+  cat >/etc/didvan-edge/zurvan.toml <<'TOML'
+[log]
+level = "info"
+format = "compact"
+
+[api]
+rest_listen = "127.0.0.1:{api_port}"
+TOML
+fi
+
+cat >/etc/systemd/system/didvan-zurvan.service <<'UNIT'
+[Unit]
+Description=Zurvan Core (Managed by Didvan)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/zurvan run -c /etc/didvan-edge/zurvan.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat >/etc/systemd/system/didvan-agent.service <<'UNIT'
+[Unit]
+Description=Didvan Edge Node Agent
+After=network-online.target didvan-zurvan.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/didvan-agent --controller-url {controller_url} --node-name {name} --api-key {raw_token} --zurvan-api-url http://127.0.0.1:{api_port} --zurvan-config-path /etc/didvan-edge/zurvan.toml
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+chmod 0600 /etc/systemd/system/didvan-agent.service
+systemctl daemon-reload
+systemctl enable --now didvan-zurvan.service >/dev/null 2>&1 || systemctl restart didvan-zurvan.service
+systemctl enable --now didvan-agent.service >/dev/null 2>&1 || systemctl restart didvan-agent.service
+sleep 2
+
+echo "[5/5] Verifying services..."
+Z_STAT="$(systemctl is-active didvan-zurvan.service || true)"
+A_STAT="$(systemctl is-active didvan-agent.service || true)"
+echo "zurvan=$Z_STAT agent=$A_STAT"
+if [ "$Z_STAT" != "active" ] || [ "$A_STAT" != "active" ]; then
+  journalctl -u didvan-zurvan.service -u didvan-agent.service -n 15 --no-pager || true
+  exit 1
+fi
+echo "OK: Edge node {name} installed and connected."
+"#,
+        api_port = req.api_port,
+        controller_url = controller_url,
+        name = name,
+        raw_token = raw_token,
+    );
+
+    // Prepare temporary SSH_ASKPASS script (wiped immediately after command completes)
+    let askpass_path = std::env::temp_dir().join(format!("dv-askpass-{}.sh", Uuid::new_v4()));
+    let pass_file = std::env::temp_dir().join(format!("dv-pw-{}", Uuid::new_v4()));
+    let write_res = async {
+        tokio::fs::write(&pass_file, req.ssh_password.as_bytes()).await?;
+        let askpass_body = format!("#!/bin/sh\ncat '{}'\n", pass_file.to_string_lossy());
+        tokio::fs::write(&askpass_path, askpass_body).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&pass_file, std::fs::Permissions::from_mode(0o600)).await?;
+            tokio::fs::set_permissions(&askpass_path, std::fs::Permissions::from_mode(0o700)).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+
+    if let Err(e) = write_res {
+        let _ = state.db.delete_api_key(created_key.id).await;
+        let _ = tokio::fs::remove_file(&pass_file).await;
+        let _ = tokio::fs::remove_file(&askpass_path).await;
+        return Err(ApiError::Internal(format!("Failed to prepare SSH auth: {e}")));
+    }
+
+    let ssh_target = format!("{ssh_user}@{host}");
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.args([
+        "-p",
+        &req.ssh_port.to_string(),
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "NumberOfPasswordPrompts=1",
+        "-o",
+        "PreferredAuthentications=password,keyboard-interactive",
+        &ssh_target,
+        "bash -s",
+    ])
+    .env("SSH_ASKPASS", &askpass_path)
+    .env("SSH_ASKPASS_REQUIRE", "force")
+    .env("DISPLAY", "none:0")
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+
+    let ssh_exec = tokio::time::timeout(StdDuration::from_secs(180), async {
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(remote_script.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        child.wait_with_output().await
+    })
+    .await;
+
+    // Immediately shred temporary credential files
+    let _ = tokio::fs::remove_file(&pass_file).await;
+    let _ = tokio::fs::remove_file(&askpass_path).await;
+
+    let output = match ssh_exec {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            let _ = state.db.delete_api_key(created_key.id).await;
+            return Err(ApiError::Internal(format!("SSH execution failed: {e}")));
+        }
+        Err(_) => {
+            let _ = state.db.delete_api_key(created_key.id).await;
+            return Err(ApiError::Internal("SSH installation timed out after 180s".to_owned()));
+        }
+    };
+
+    let combined_log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .replace(&req.ssh_password, "***")
+    .replace(&raw_token, "***");
+
+    if !output.status.success() {
+        let _ = state.db.delete_api_key(created_key.id).await;
+        return Err(ApiError::Internal(format!(
+            "Remote installation failed:\n{}",
+            combined_log.chars().take(1500).collect::<String>()
+        )));
+    }
+
+    // Register node in DB with GeoIP auto-fill
+    let mut create_req = CreateNodeRequest {
+        name: name.clone(),
+        address: host.clone(),
+        api_port: req.api_port,
+        tags: req.tags,
+        country_code: req.country_code,
+        lat: req.lat,
+        lon: req.lon,
+    };
+    let missing_cc = create_req
+        .country_code
+        .as_deref()
+        .map_or("", str::trim)
+        .is_empty();
+    if (missing_cc || create_req.lat.is_none() || create_req.lon.is_none())
+        && let Some(info) = lookup_geoip(Some(host.as_str())).await
+    {
+        if missing_cc {
+            create_req.country_code = Some(info.country_code);
+        }
+        if create_req.lat.is_none() {
+            create_req.lat = Some(info.lat);
+        }
+        if create_req.lon.is_none() {
+            create_req.lon = Some(info.lon);
+        }
+    }
+    if let Some(cc) = create_req.country_code.as_mut() {
+        let norm = cc.trim().to_ascii_uppercase();
+        if norm.is_empty() {
+            create_req.country_code = None;
+        } else {
+            *cc = norm;
+        }
+    }
+
+    let created = state.db.create_node(&create_req).await?;
+    state.events.publish_alert(
+        AlertSeverity::Info,
+        "Edge Node Auto-Installed",
+        format!("Node '{}' ({}) installed via SSH and joined fleet", created.name, created.address),
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(AutoInstallNodeResponse {
+            success: true,
+            node: created,
+            message: format!("Edge node '{name}' installed and connected"),
+            log: combined_log,
+        }),
+    ))
 }

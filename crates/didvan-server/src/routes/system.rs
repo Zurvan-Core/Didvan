@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{Duration as ChronoDuration, Utc};
 use didvan_db::{Database, SecretVault};
@@ -1186,4 +1186,510 @@ pub fn spawn_tls_renewal_task(events: crate::telemetry::EventBus) {
             }
         }
     });
+}
+
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GithubStarsResponse {
+    pub repo: String,
+    pub url: String,
+    pub stars: u64,
+}
+
+static GH_STARS_CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(std::time::Instant, u64)>>> =
+    std::sync::OnceLock::new();
+
+pub async fn github_stars() -> Json<GithubStarsResponse> {
+    let repo = "Zurvan-Core/Didvan".to_owned();
+    let url = "https://github.com/Zurvan-Core/Didvan".to_owned();
+    let cache = GH_STARS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().await;
+        if let Some((ts, stars)) = *guard {
+            if ts.elapsed() < std::time::Duration::from_secs(1800) {
+                return Json(GithubStarsResponse { repo, url, stars });
+            }
+        }
+    }
+    let mut stars: u64 = 0;
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .user_agent("Didvan-Panel")
+        .build()
+    {
+        if let Ok(resp) = client
+            .get("https://api.github.com/repos/Zurvan-Core/Didvan")
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(n) = val.get("stargazers_count").and_then(|v| v.as_u64()) {
+                    stars = n;
+                    let mut guard = cache.lock().await;
+                    *guard = Some((std::time::Instant::now(), stars));
+                }
+            }
+        }
+    }
+    Json(GithubStarsResponse { repo, url, stars })
+}
+
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ZurvanReleaseItem {
+    pub tag: String,
+    pub name: String,
+    pub published_at: String,
+    pub prerelease: bool,
+    pub asset_name: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ZurvanReleasesResponse {
+    pub panel_version: String,
+    pub core_version: String,
+    pub repo_url: String,
+    pub latest_tag: Option<String>,
+    pub update_available: bool,
+    pub fetched_at: String,
+    pub target_arch: String,
+    pub binary_path: String,
+    pub has_local_backup: bool,
+    pub releases: Vec<ZurvanReleaseItem>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ZurvanReleasesQuery {
+    pub refresh: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SwitchZurvanVersionRequest {
+    pub tag: String,
+    pub download_url: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct SwitchZurvanVersionResponse {
+    pub success: bool,
+    pub previous_version: String,
+    pub new_version: String,
+    pub message: String,
+}
+
+static ZURVAN_RELEASES_CACHE: std::sync::OnceLock<
+    tokio::sync::Mutex<Option<(std::time::Instant, String, Vec<ZurvanReleaseItem>)>>,
+> = std::sync::OnceLock::new();
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    // Extract first X.Y.Z occurrence from strings like "v0.1.1" or "Zurvan v0.1.0 Build 1"
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut j = i;
+            let mut parts: Vec<u64> = Vec::new();
+            while j < bytes.len() && parts.len() < 3 {
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == start {
+                    break;
+                }
+                if let Ok(num) = raw[start..j].parse::<u64>() {
+                    parts.push(num);
+                } else {
+                    break;
+                }
+                if parts.len() < 3 && j < bytes.len() && bytes[j] == b'.' {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if parts.len() >= 2 {
+                return Some((parts[0], parts[1], *parts.get(2).unwrap_or(&0)));
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+async fn fetch_zurvan_releases_from_github(arch: &str) -> Option<Vec<ZurvanReleaseItem>> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("Didvan-Panel")
+        .build()
+        .ok()?;
+    let resp = client
+        .get("https://api.github.com/repos/Zurvan-Core/Zurvan/releases?per_page=20")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let arr = resp.json::<Vec<serde_json::Value>>().await.ok()?;
+    let arch_keys: &[&str] = if arch == "aarch64" {
+        &["arm64", "aarch64"]
+    } else {
+        &["amd64", "x86_64"]
+    };
+    let mut fetched = Vec::new();
+    for rel in arr {
+        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        if tag.is_empty() || rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let name = rel.get("name").and_then(|v| v.as_str()).unwrap_or(&tag).to_owned();
+        let published_at = rel.get("published_at").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let prerelease = rel.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut best_asset = (String::new(), String::new());
+        if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
+            for a in assets {
+                let aname = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let alow = aname.to_ascii_lowercase();
+                let aurl = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+                if alow.contains("linux")
+                    && !alow.contains("android")
+                    && arch_keys.iter().any(|k| alow.contains(k))
+                    && !alow.ends_with(".sha256")
+                    && !alow.ends_with(".sig")
+                {
+                    best_asset = (aname.to_owned(), aurl.to_owned());
+                    break;
+                }
+            }
+        }
+        fetched.push(ZurvanReleaseItem {
+            tag,
+            name,
+            published_at,
+            prerelease,
+            asset_name: best_asset.0,
+            download_url: best_asset.1,
+        });
+    }
+    Some(fetched)
+}
+
+pub async fn zurvan_releases(
+    State(state): State<AppState>,
+    _auth: AuthContext,
+    Query(query): Query<ZurvanReleasesQuery>,
+) -> Json<ZurvanReleasesResponse> {
+    let core_version = match state.zurvan.cli.run_args(&["--version"]).await {
+        Ok(out) if out.success && !out.stdout.trim().is_empty() => out.stdout.trim().to_owned(),
+        _ => "unknown".to_owned(),
+    };
+    let bin_path = state.zurvan.cli.binary_path().to_owned();
+    let backup_path = format!("{bin_path}.bak-prev");
+    let has_local_backup = std::path::Path::new(&backup_path).is_file();
+    let arch = std::env::consts::ARCH;
+    let force_refresh = query.refresh.unwrap_or(false);
+
+    let cache = ZURVAN_RELEASES_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut cached_pair: Option<(String, Vec<ZurvanReleaseItem>)> = None;
+    let mut stale_pair: Option<(String, Vec<ZurvanReleaseItem>)> = None;
+    {
+        let guard = cache.lock().await;
+        if let Some((ts, ref fetched_at, ref list)) = *guard {
+            stale_pair = Some((fetched_at.clone(), list.clone()));
+            if !force_refresh && ts.elapsed() < std::time::Duration::from_secs(600) {
+                cached_pair = Some((fetched_at.clone(), list.clone()));
+            }
+        }
+    }
+
+    let (fetched_at, releases) = match cached_pair {
+        Some(pair) => pair,
+        None => match fetch_zurvan_releases_from_github(arch).await {
+            Some(list) => {
+                let now_iso = Utc::now().to_rfc3339();
+                let mut guard = cache.lock().await;
+                *guard = Some((std::time::Instant::now(), now_iso.clone(), list.clone()));
+                (now_iso, list)
+            }
+            None => stale_pair.unwrap_or_else(|| (Utc::now().to_rfc3339(), Vec::new())),
+        },
+    };
+
+    let latest_rel = releases
+        .iter()
+        .find(|r| !r.prerelease && !r.download_url.is_empty())
+        .or_else(|| releases.iter().find(|r| !r.download_url.is_empty()));
+    let latest_tag = latest_rel.map(|r| r.tag.clone());
+    let update_available = match (parse_semver_tuple(&core_version), latest_tag.as_deref().and_then(parse_semver_tuple)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    };
+
+    Json(ZurvanReleasesResponse {
+        panel_version: env!("CARGO_PKG_VERSION").to_owned(),
+        core_version,
+        repo_url: "https://github.com/Zurvan-Core/Zurvan".to_owned(),
+        latest_tag,
+        update_available,
+        fetched_at,
+        target_arch: arch.to_owned(),
+        binary_path: bin_path,
+        has_local_backup,
+        releases,
+    })
+}
+
+pub async fn zurvan_switch(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<SwitchZurvanVersionRequest>,
+) -> Result<Json<SwitchZurvanVersionResponse>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let bin_path = state.zurvan.cli.binary_path().to_owned();
+    let backup_path = format!("{bin_path}.bak-prev");
+    let previous_version = match state.zurvan.cli.run_args(&["--version"]).await {
+        Ok(out) if out.success && !out.stdout.trim().is_empty() => out.stdout.trim().to_owned(),
+        _ => "unknown".to_owned(),
+    };
+
+    let tmp_bin = std::env::temp_dir().join(format!("zurvan-switch-{}", uuid::Uuid::new_v4()));
+
+    if req.tag == "local-backup" {
+        if !std::path::Path::new(&backup_path).is_file() {
+            return Err(ApiError::BadRequest("No local backup binary found".to_owned()));
+        }
+        tokio::fs::copy(&backup_path, &tmp_bin)
+            .await
+            .map_err(|e| ApiError::Internal(format!("Failed to stage backup: {e}")))?;
+    } else {
+        let mut resolved_url = req
+            .download_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(ToOwned::to_owned);
+        if resolved_url.is_none() {
+            let arch = std::env::consts::ARCH;
+            let cache = ZURVAN_RELEASES_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+            {
+                let guard = cache.lock().await;
+                if let Some((_, _, ref list)) = *guard {
+                    if let Some(item) = list.iter().find(|r| r.tag == req.tag && !r.download_url.is_empty()) {
+                        resolved_url = Some(item.download_url.clone());
+                    }
+                }
+            }
+            if resolved_url.is_none() {
+                if let Some(list) = fetch_zurvan_releases_from_github(arch).await {
+                    let now_iso = Utc::now().to_rfc3339();
+                    if let Some(item) = list.iter().find(|r| r.tag == req.tag && !r.download_url.is_empty()) {
+                        resolved_url = Some(item.download_url.clone());
+                    }
+                    let mut guard = cache.lock().await;
+                    *guard = Some((std::time::Instant::now(), now_iso, list));
+                }
+            }
+        }
+        let url = resolved_url
+            .ok_or_else(|| ApiError::BadRequest("No compatible Linux release asset found on GitHub for this tag".to_owned()))?;
+        if !url.starts_with("https://github.com/Zurvan-Core/Zurvan/releases/download/") {
+            return Err(ApiError::BadRequest("Download URL must be an official Zurvan-Core/Zurvan GitHub release".to_owned()));
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(90))
+            .user_agent("Didvan-Panel")
+            .build()
+            .map_err(|e| ApiError::Internal(format!("HTTP client error: {e}")))?;
+        let bytes = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ApiError::Internal(format!("Download failed: {e}")))?
+            .error_for_status()
+            .map_err(|e| ApiError::Internal(format!("Release download HTTP error: {e}")))?
+            .bytes()
+            .await
+            .map_err(|e| ApiError::Internal(format!("Failed to read release body: {e}")))?;
+
+        let lower = url.to_ascii_lowercase();
+        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+            let tmp_tar = std::env::temp_dir().join(format!("zurvan-dl-{}.tar.gz", uuid::Uuid::new_v4()));
+            let tmp_dir = std::env::temp_dir().join(format!("zurvan-ext-{}", uuid::Uuid::new_v4()));
+            let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+            tokio::fs::write(&tmp_tar, &bytes)
+                .await
+                .map_err(|e| ApiError::Internal(format!("Failed to write archive: {e}")))?;
+            let status = tokio::process::Command::new("tar")
+                .args(["-xzf", &tmp_tar.to_string_lossy(), "-C", &tmp_dir.to_string_lossy()])
+                .status()
+                .await
+                .map_err(|e| ApiError::Internal(format!("Failed to extract tar.gz: {e}")))?;
+            let _ = tokio::fs::remove_file(&tmp_tar).await;
+            if !status.success() {
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                return Err(ApiError::Internal("tar extraction failed".to_owned()));
+            }
+            // Prefer exact `zurvan` binary name inside extracted archive
+            let exact_out = tokio::process::Command::new("find")
+                .args([tmp_dir.to_string_lossy().as_ref(), "-type", "f", "-name", "zurvan"])
+                .output()
+                .await
+                .map_err(|e| ApiError::Internal(format!("Failed to locate extracted binary: {e}")))?;
+            let mut found = String::from_utf8_lossy(&exact_out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if found.is_empty() {
+                let find_out = tokio::process::Command::new("find")
+                    .args([tmp_dir.to_string_lossy().as_ref(), "-type", "f", "-name", "zurvan*"])
+                    .output()
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("Failed to locate extracted binary: {e}")))?;
+                found = String::from_utf8_lossy(&find_out.stdout)
+                    .lines()
+                    .find(|l| !l.ends_with(".service") && !l.ends_with(".toml") && !l.ends_with(".txt"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+            }
+            if found.is_empty() {
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                return Err(ApiError::Internal("No zurvan binary found inside archive".to_owned()));
+            }
+            tokio::fs::copy(&found, &tmp_bin)
+                .await
+                .map_err(|e| ApiError::Internal(format!("Failed to stage binary: {e}")))?;
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        } else {
+            tokio::fs::write(&tmp_bin, &bytes)
+                .await
+                .map_err(|e| ApiError::Internal(format!("Failed to write binary: {e}")))?;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755)).await;
+    }
+
+    // Verify downloaded binary executes cleanly
+    let ver_out = tokio::process::Command::new(&tmp_bin)
+        .arg("--version")
+        .output()
+        .await
+        .map_err(|e| ApiError::Internal(format!("Downloaded binary failed verification: {e}")))?;
+    if !ver_out.status.success() {
+        let _ = tokio::fs::remove_file(&tmp_bin).await;
+        return Err(ApiError::Internal("Downloaded binary returned non-zero on --version".to_owned()));
+    }
+    let new_version = String::from_utf8_lossy(&ver_out.stdout).trim().to_owned();
+
+    // Backup current binary and swap atomically
+    let _ = tokio::fs::copy(&bin_path, &backup_path).await;
+    let staged_next = format!("{bin_path}.next");
+    if let Err(e) = tokio::fs::copy(&tmp_bin, &staged_next).await {
+        let _ = tokio::fs::remove_file(&tmp_bin).await;
+        return Err(ApiError::Internal(format!(
+            "Cannot write to {bin_path} ({e}). Ensure systemd ReadWritePaths includes the zurvan binary directory."
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&staged_next, std::fs::Permissions::from_mode(0o755)).await;
+    }
+    let _ = tokio::fs::remove_file(&tmp_bin).await;
+    tokio::fs::rename(&staged_next, &bin_path)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Atomic swap failed: {e}")))?;
+
+    // Restart Zurvan Core; if restart fails, roll back automatically
+    if let Err(e) = state.zurvan.supervisor.restart().await {
+        if std::path::Path::new(&backup_path).is_file() {
+            let _ = tokio::fs::copy(&backup_path, &staged_next).await;
+            let _ = tokio::fs::rename(&staged_next, &bin_path).await;
+            let _ = state.zurvan.supervisor.restart().await;
+        }
+        return Err(ApiError::Internal(format!("Core restart failed after swap, rolled back to previous version: {e}")));
+    }
+
+    Ok(Json(SwitchZurvanVersionResponse {
+        success: true,
+        previous_version,
+        new_version: new_version.clone(),
+        message: format!("Switched Zurvan Core to {new_version} and restarted core"),
+    }))
+}
+
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IpLimitPolicy {
+    pub enabled: bool,
+    pub default_ip_limit: i32,
+    pub min_active_traffic_mb: u64,
+    pub detection_window_secs: u64,
+    pub action: String, // "temp_ban" | "sub_notice" | "both"
+    pub ban_minutes: u64,
+    pub cooldown_minutes: u64,
+    pub sub_notice_text: String,
+}
+
+impl Default for IpLimitPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_ip_limit: 0,
+            min_active_traffic_mb: 100,
+            detection_window_secs: 180,
+            action: "both".to_owned(),
+            ban_minutes: 5,
+            cooldown_minutes: 10,
+            sub_notice_text: "⚠️ محدودیت تعداد کاربر (IP Limit) — تا {minutes} دقیقه دیگر به‌صورت خودکار آزاد می‌شود".to_owned(),
+        }
+    }
+}
+
+pub async fn get_ip_limit_policy(
+    State(state): State<AppState>,
+    _auth: AuthContext,
+) -> Result<Json<IpLimitPolicy>, ApiError> {
+    let policy = match state.db.get_setting_raw("ip_limit_policy").await? {
+        Some(raw) => serde_json::from_str::<IpLimitPolicy>(&raw).unwrap_or_default(),
+        None => IpLimitPolicy::default(),
+    };
+    Ok(Json(policy))
+}
+
+pub async fn update_ip_limit_policy(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(mut req): Json<IpLimitPolicy>,
+) -> Result<Json<IpLimitPolicy>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    if req.default_ip_limit < 0 {
+        req.default_ip_limit = 0;
+    }
+    if req.min_active_traffic_mb == 0 {
+        req.min_active_traffic_mb = 10;
+    }
+    if req.detection_window_secs < 30 {
+        req.detection_window_secs = 30;
+    }
+    if req.ban_minutes == 0 {
+        req.ban_minutes = 1;
+    }
+    if !matches!(req.action.as_str(), "temp_ban" | "sub_notice" | "both") {
+        req.action = "both".to_owned();
+    }
+    let json_str = serde_json::to_string(&req)
+        .map_err(|e| ApiError::Internal(format!("Failed to serialize policy: {e}")))?;
+    state.db.set_setting_raw("ip_limit_policy", &json_str).await?;
+    Ok(Json(req))
 }

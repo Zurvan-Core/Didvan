@@ -1,4 +1,5 @@
 import {
+  BarChart3,
   BookOpen,
   ChevronDown,
   Command as CommandIcon,
@@ -20,15 +21,17 @@ import {
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
+  Star,
   Users,
   Waypoints,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 import { Badge, Button } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
-import { getBasePath, type AdminView } from "@/lib/api";
+import { getBasePath, systemApi, type AdminView } from "@/lib/api";
 import { useI18n, type Locale } from "@/lib/i18n";
 import { EASE_OUT, SPRING_RAIL, SPRING_TACTILE } from "@/lib/motion";
 import { cn } from "@/lib/utils";
@@ -53,6 +56,10 @@ const NAV_GROUPS: NavGroup[] = [
     path: "/",
     labelKey: "nav.overview",
     icon: LayoutDashboard,
+    children: [
+      { path: "/", labelKey: "nav.overviewDashboard", icon: LayoutDashboard },
+      { path: "/quality-control", labelKey: "nav.qualityControl", icon: BarChart3 },
+    ],
   },
   {
     id: "inbounds",
@@ -134,6 +141,11 @@ export function AppShell({
   children: ReactNode;
 }) {
   const { t, dir, locale, setLocale } = useI18n();
+  const { data: ghRepo } = useQuery({
+    queryKey: ["github-stars"],
+    queryFn: systemApi.githubStars,
+    staleTime: 30 * 60 * 1000,
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     return localStorage.getItem("didvan_sidebar_collapsed") === "1";
@@ -344,6 +356,33 @@ export function AppShell({
         </div>
 
         {renderNavList(false)}
+
+        <div className="px-2.5 pb-2.5 shrink-0">
+          <a
+            href={ghRepo?.url ?? "https://github.com/Zurvan-Core/Didvan"}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={locale === "fa" ? "حمایت از پروژه در گیت‌هاب (ستاره بدهید)" : "Star Didvan on GitHub"}
+            className={cn(
+              "group flex items-center rounded-lg border border-[#6E6E6E]/25 bg-[#1D1D1D] hover:border-[#F08700]/60 hover:bg-[#242424] transition-colors",
+              collapsed ? "justify-center p-2" : "justify-between px-3 py-2 gap-2",
+            )}
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <Star className="h-3.5 w-3.5 shrink-0 text-[#F08700] group-hover:fill-[#F08700] transition-colors" />
+              {!collapsed && (
+                <span className="text-[11px] font-medium text-[#FDFDFD]/85 truncate">
+                  {locale === "fa" ? "ستاره در گیت‌هاب" : "Star on GitHub"}
+                </span>
+              )}
+            </span>
+            {!collapsed && (
+              <span className="rounded-md bg-[#242424] group-hover:bg-[#161616] px-1.5 py-0.5 text-[10px] font-mono text-[#F08700] shrink-0">
+                ★ {ghRepo?.stars ?? "—"}
+              </span>
+            )}
+          </a>
+        </div>
 
         <div className="p-3 border-t border-[#6E6E6E]/25 shrink-0">
           <div

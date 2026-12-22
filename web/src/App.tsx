@@ -63,6 +63,9 @@ function lazyWithReload<T extends ComponentType<any>>(
   });
 }
 
+const QualityControlPage = lazyWithReload(() =>
+  import("@/pages/QualityControlPage").then((m) => ({ default: m.QualityControlPage })),
+);
 const InboundsPage = lazyWithReload(() =>
   import("@/pages/InboundsPage").then((m) => ({ default: m.InboundsPage })),
 );
@@ -233,6 +236,7 @@ function AuthenticatedLayout({ pathname }: { pathname: string }) {
         />
       );
     }
+    if (pathname === "/quality-control") return <QualityControlPage />;
     return (
       <OverviewPage
         latestHost={telemetry.latestHost}
@@ -287,6 +291,7 @@ function AuthenticatedLayout({ pathname }: { pathname: string }) {
 
 const rootRoute = createRootRoute({ component: RootLayout });
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: () => null });
+const qualityControlRoute = createRoute({ getParentRoute: () => rootRoute, path: "/quality-control", component: () => null });
 const inboundsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/inbounds", component: () => null });
 const groupsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/groups", component: () => null });
 const outboundsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/outbounds", component: () => null });
@@ -307,6 +312,7 @@ const securityRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sec
 
 const routeTree = rootRoute.addChildren([
   indexRoute,
+  qualityControlRoute,
   inboundsRoute,
   groupsRoute,
   outboundsRoute,

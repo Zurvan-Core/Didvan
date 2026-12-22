@@ -98,7 +98,16 @@ pub async fn serve_public_asset(uri: Uri) -> Response {
 
 fn render_index_html(prefix: &str, raw: &[u8]) -> Vec<u8> {
     if prefix.is_empty() || prefix == "/" {
-        return raw.to_vec();
+        let Ok(html) = std::str::from_utf8(raw) else {
+            return raw.to_vec();
+        };
+        return html
+            .replacen("<head>", "<head>\n    <base href=\"/\" />", 1)
+            .replace("src=\"./assets/", "src=\"/assets/")
+            .replace("href=\"./assets/", "href=\"/assets/")
+            .replace("href=\"./logo.png\"", "href=\"/logo.png\"")
+            .replace("href=\"./manifest.webmanifest\"", "href=\"/manifest.webmanifest\"")
+            .into_bytes();
     }
 
     let Ok(html) = std::str::from_utf8(raw) else {

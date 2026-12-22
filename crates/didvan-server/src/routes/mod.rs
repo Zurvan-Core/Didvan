@@ -1,6 +1,9 @@
 pub mod auth;
 pub mod ops;
 pub mod proxy;
+pub mod quality_control;
+pub mod smart_routing;
+pub mod tunnels;
 pub mod subscriptions;
 pub mod system;
 pub mod zurvan;
@@ -105,6 +108,7 @@ pub fn api_router() -> Router<AppState> {
             get(proxy::list_routing_rules).post(proxy::create_routing_rule),
         )
         .route("/routing-rules/{id}", delete(proxy::delete_routing_rule))
+        .route("/routing/smart-iran", get(smart_routing::get_smart_iran_routing).post(smart_routing::update_smart_iran_routing))
         .route(
             "/dns",
             get(proxy::get_dns_config).put(proxy::update_dns_config),
@@ -127,6 +131,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/users/bulk", post(ops::bulk_user_action))
         .route("/traffic/rollups", get(ops::traffic_rollups))
         .route("/traffic/summary", get(ops::traffic_summary))
+        .route("/traffic/quality-control", get(quality_control::quality_control_report))
         .route("/presets", get(ops::list_presets).post(ops::create_preset))
         .route("/presets/{id}", delete(ops::delete_preset))
         .route(
@@ -146,7 +151,11 @@ pub fn api_router() -> Router<AppState> {
             post(ops::test_notification_channel),
         )
         .route("/nodes", get(ops::list_nodes).post(ops::create_node))
-        .route("/nodes/{id}", delete(ops::delete_node))
+        .route("/nodes/auto-install", post(ops::auto_install_node))
+        .route("/nodes/{id}", put(ops::update_node).delete(ops::delete_node))
+        .route("/tunnels", get(tunnels::list_tunnels).post(tunnels::create_tunnel))
+        .route("/tunnels/{id}", delete(tunnels::delete_tunnel))
+        .route("/tunnels/{id}/retry", post(tunnels::retry_tunnel))
         .route("/agent/heartbeat", post(ops::agent_heartbeat))
         .route("/agent/traffic", post(ops::agent_traffic_report))
         .route("/agent/sync", get(ops::agent_sync))
@@ -180,6 +189,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/system/backups/restore", post(system::restore_backup))
         .route("/system/migrate", post(system::migrate_panel))
         .route("/system/version", get(system::system_version))
+        .route("/system/github-stars", get(system::github_stars))
+        .route("/system/zurvan-releases", get(system::zurvan_releases))
+        .route("/system/zurvan-switch", post(system::zurvan_switch))
+        .route("/system/ip-limit-policy", get(system::get_ip_limit_policy).put(system::update_ip_limit_policy))
         .route("/openapi.json", get(system::openapi_spec))
         .route("/ws", get(ws_handler))
 }

@@ -357,6 +357,44 @@ pub async fn public_sub_endpoint(
         }
     });
 
+    // If user is currently under an active Smart IP Limit restriction and policy shows sub notice:
+    if let Some(rem_mins) = crate::accounting::ip_limit_ban_remaining_mins(&sub.username) {
+        let policy = match state.db.get_setting_raw("ip_limit_policy").await {
+            Ok(Some(raw)) => serde_json::from_str::<crate::routes::system::IpLimitPolicy>(&raw)
+                .unwrap_or_default(),
+            _ => crate::routes::system::IpLimitPolicy::default(),
+        };
+        if policy.action == "sub_notice" || policy.action == "both" {
+            use base64::Engine;
+            let msg = policy
+                .sub_notice_text
+                .replace("{minutes}", &rem_mins.to_string());
+            let encoded_frag: String = msg
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect();
+            let notice_uri = format!(
+                "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:443?type=tcp#{encoded_frag}"
+            );
+            let notice_body = if format == "raw" {
+                notice_uri
+            } else {
+                base64::engine::general_purpose::STANDARD.encode(notice_uri.as_bytes())
+            };
+            let mut r = notice_body.into_response();
+            if let Ok(v) = HeaderValue::from_str("text/plain; charset=utf-8") {
+                r.headers_mut().insert(header::CONTENT_TYPE, v);
+            }
+            return Ok(r);
+        }
+    }
+
     let (content_type, body) = if format == "base64" || format == "raw" {
         use base64::Engine;
         let all_uris = build_fleet_share_uris(&host, &nodes, &sub, &inbounds, &bindings);
