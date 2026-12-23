@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZethRise/Didvan"><img src="https://img.shields.io/badge/version-v0.1.0-007BB5?style=for-the-badge&logo=rust" alt="Version v0.1.0"></a>
+  <a href="https://github.com/ZethRise/Didvan"><img src="https://img.shields.io/badge/version-v0.1.1-007BB5?style=for-the-badge&logo=rust" alt="Version v0.1.1"></a>
   <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/core-Zurvan%20Core-F08700?style=for-the-badge" alt="Powered by Zurvan Core"></a>
   <a href="#architecture"><img src="https://img.shields.io/badge/stack-Rust%20%7C%20TypeScript%207-1D1D1D?style=for-the-badge" alt="Rust and TypeScript 7"></a>
   <a href="https://github.com/ZethRise/Didvan/stargazers"><img src="https://img.shields.io/github/stars/ZethRise/Didvan?style=for-the-badge&color=007BB5" alt="GitHub Stars"></a>
@@ -17,7 +17,7 @@
 </p>
 
 > [!WARNING]
-> **v0.1.0** — **Didvan** is a purpose-built management panel for [Zurvan Core](https://github.com/ZethRise/Zurvan). It compiles the entire backend and React/TypeScript 7 web interface into a single memory-safe Rust binary with zero Node.js runtime on the server. it's STILL under development and exprimental. the project is formed and built with the help of AI Agents
+> **v0.1.1** — **Didvan** is a purpose-built management panel for [Zurvan Core](https://github.com/ZethRise/Zurvan). It compiles the entire backend and React/TypeScript 7 web interface into a single memory-safe Rust binary with zero Node.js runtime on the server. it's STILL under development and exprimental. the project is formed and built with the help of AI Agents
 
 ## What Didvan does
 

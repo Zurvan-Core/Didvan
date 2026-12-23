@@ -73,7 +73,7 @@ const DOC_SECTIONS: DocSection[] = [
         curl: `curl -s http://127.0.0.1:8443/api/v1/auth/status`,
         typescript: `const res = await fetch("/api/v1/auth/status", { credentials: "include" });\nconst data = await res.json();`,
         rust: `let status: serde_json::Value = reqwest::get("http://127.0.0.1:8443/api/v1/auth/status")\n    .await?\n    .json()\n    .await?;`,
-        response: `{\n  "initialized": true,\n  "authenticated": true,\n  "panel_path": "/",\n  "version": "0.1.0"\n}`,
+        response: `{\n  "initialized": true,\n  "authenticated": true,\n  "panel_path": "/",\n  "version": "0.1.1"\n}`,
       },
     ],
   },
