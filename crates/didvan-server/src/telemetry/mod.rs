@@ -6,14 +6,14 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use chrono::Utc;
 use didvan_shared::{
-    AlertEvent, AlertSeverity, HostMetricsSnapshot, StreamLogEntry, WsClientCommand, WsServerEvent,
-    ZurvanMetricsSnapshot,
+    AlertEvent, AlertSeverity, HostMetricsSnapshot, StreamLogEntry, SupervisorState,
+    WsClientCommand, WsServerEvent, ZurvanMetricsSnapshot,
 };
 use didvan_zurvan::ZurvanBridge;
 use futures_util::{SinkExt, StreamExt};
 use sysinfo::{Networks, System};
 use tokio::sync::broadcast;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use crate::auth::AuthContext;
 use crate::state::AppState;
@@ -116,9 +116,37 @@ pub fn spawn_telemetry_tasks(
     let zurvan_bus = events.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let mut last_auto_restart: Option<std::time::Instant> = None;
         loop {
             interval.tick().await;
-            let snap = zurvan.supervisor.snapshot().await;
+            let mut snap = zurvan.supervisor.snapshot().await;
+            if snap.state == SupervisorState::Crashed
+                && last_auto_restart
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+            {
+                last_auto_restart = Some(std::time::Instant::now());
+                warn!(
+                    last_error = ?snap.last_error,
+                    "zurvan core crashed; attempting automatic restart"
+                );
+                match zurvan.supervisor.start().await {
+                    Ok(restarted) => {
+                        info!(pid = ?restarted.pid, "zurvan core auto-restarted after crash");
+                        zurvan_bus.publish_alert(
+                            AlertSeverity::Warning,
+                            "Zurvan Core Auto-Restarted",
+                            format!(
+                                "Zurvan core exited unexpectedly ({}) and was automatically restarted",
+                                snap.last_error.as_deref().unwrap_or("unknown error")
+                            ),
+                        );
+                        snap = restarted;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "automatic zurvan core restart failed");
+                    }
+                }
+            }
             let health = zurvan.api.health().await.ok();
             let stats = zurvan.api.query_stats(false).await.ok();
 

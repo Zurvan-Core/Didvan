@@ -1248,6 +1248,7 @@ pub struct ZurvanReleaseItem {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ZurvanReleasesResponse {
     pub panel_version: String,
+    pub panel_uptime_secs: u64,
     pub core_version: String,
     pub repo_url: String,
     pub latest_tag: Option<String>,
@@ -1431,6 +1432,7 @@ pub async fn zurvan_releases(
 
     Json(ZurvanReleasesResponse {
         panel_version: env!("CARGO_PKG_VERSION").to_owned(),
+        panel_uptime_secs: state.started_at.elapsed().as_secs(),
         core_version,
         repo_url: "https://github.com/Zurvan-Core/Zurvan".to_owned(),
         latest_tag,

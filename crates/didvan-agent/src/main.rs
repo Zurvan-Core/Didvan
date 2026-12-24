@@ -3,7 +3,7 @@ use std::time::Duration;
 use clap::Parser;
 use didvan_shared::{
     AgentHeartbeatRequest, AgentSyncResponse, AgentTrafficDelta, AgentTrafficReportRequest,
-    ZurvanStatsResponse,
+    ZurvanTrafficStat,
 };
 use sysinfo::System;
 use tracing::{info, warn};
@@ -43,7 +43,8 @@ async fn main() {
     let zurvan_base = args.zurvan_api_url.trim_end_matches('/');
     let zurvan_reload_url = format!("{zurvan_base}/api/v1/reload");
     let zurvan_health_url = format!("{zurvan_base}/health");
-    let zurvan_stats_url = format!("{zurvan_base}/api/v1/stats?reset=true");
+    let zurvan_user_stats_url = format!("{zurvan_base}/api/v1/stats/users?reset=true");
+    let zurvan_inbound_stats_url = format!("{zurvan_base}/api/v1/stats/inbounds?reset=true");
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
@@ -95,43 +96,51 @@ async fn main() {
             warn!(error = %err, "controller heartbeat failed; retrying next interval");
         }
 
-        if let Ok(resp) = client.get(&zurvan_stats_url).send().await
-            && resp.status().is_success()
-            && let Ok(stats) = resp.json::<ZurvanStatsResponse>().await
-        {
-            let users: Vec<AgentTrafficDelta> = stats
-                .users
-                .into_iter()
-                .filter(|u| u.bytes_up > 0 || u.bytes_down > 0)
-                .map(|u| AgentTrafficDelta {
-                    name: u.name,
-                    bytes_up: u.bytes_up,
-                    bytes_down: u.bytes_down,
-                })
-                .collect();
-            let inbounds: Vec<AgentTrafficDelta> = stats
-                .inbounds
-                .into_iter()
-                .filter(|i| i.bytes_up > 0 || i.bytes_down > 0)
-                .map(|i| AgentTrafficDelta {
-                    name: i.name,
-                    bytes_up: i.bytes_up,
-                    bytes_down: i.bytes_down,
-                })
-                .collect();
-            if !users.is_empty() || !inbounds.is_empty() {
-                let report = AgentTrafficReportRequest {
-                    node_name: args.node_name.clone(),
-                    users,
-                    inbounds,
-                };
-                let mut tr_req = client.post(&traffic_url).json(&report);
-                if let Some(key) = args.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-                    tr_req = tr_req.bearer_auth(key.trim());
+        let raw_users: Vec<ZurvanTrafficStat> = match client.get(&zurvan_user_stats_url).send().await {
+            Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let raw_inbounds: Vec<ZurvanTrafficStat> = match client.get(&zurvan_inbound_stats_url).send().await {
+            Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+            _ => Vec::new(),
+        };
+
+        let users: Vec<AgentTrafficDelta> = raw_users
+            .into_iter()
+            .filter(|u| u.bytes_up > 0 || u.bytes_down > 0)
+            .map(|u| AgentTrafficDelta {
+                name: u.name,
+                bytes_up: u.bytes_up,
+                bytes_down: u.bytes_down,
+            })
+            .collect();
+        let inbounds: Vec<AgentTrafficDelta> = raw_inbounds
+            .into_iter()
+            .filter(|i| i.bytes_up > 0 || i.bytes_down > 0)
+            .map(|i| AgentTrafficDelta {
+                name: i.name,
+                bytes_up: i.bytes_up,
+                bytes_down: i.bytes_down,
+            })
+            .collect();
+        if !users.is_empty() || !inbounds.is_empty() {
+            let report = AgentTrafficReportRequest {
+                node_name: args.node_name.clone(),
+                users,
+                inbounds,
+            };
+            let mut tr_req = client.post(&traffic_url).json(&report);
+            if let Some(key) = args.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                tr_req = tr_req.bearer_auth(key.trim());
+            }
+            match tr_req.send().await {
+                Ok(resp) if !resp.status().is_success() => {
+                    warn!(status = %resp.status(), "controller rejected traffic delta report");
                 }
-                if let Err(err) = tr_req.send().await {
+                Err(err) => {
                     warn!(error = %err, "failed to report traffic deltas to controller");
                 }
+                _ => {}
             }
         }
 
@@ -144,20 +153,31 @@ async fn main() {
             && let Ok(sync_data) = resp.json::<AgentSyncResponse>().await
             && sync_data.config_hash != last_hash
         {
-            let tmp_path = format!("{}.tmp", args.zurvan_config_path);
-            if tokio::fs::write(&tmp_path, &sync_data.config_toml).await.is_ok() {
-                let _ = tokio::fs::rename(&tmp_path, &args.zurvan_config_path).await;
-            }
-            if let Ok(r) = client
+            // Validate & hot-reload Zurvan FIRST before overwriting the on-disk config,
+            // so a rejected config never corrupts restarts.
+            match client
                 .post(&zurvan_reload_url)
                 .header("content-type", "text/plain; charset=utf-8")
-                .body(sync_data.config_toml)
+                .body(sync_data.config_toml.clone())
                 .send()
                 .await
-                && r.status().is_success()
             {
-                info!(hash = %sync_data.config_hash, "synced and hot-reloaded local Zurvan Core");
-                last_hash = sync_data.config_hash;
+                Ok(r) if r.status().is_success() => {
+                    let tmp_path = format!("{}.tmp", args.zurvan_config_path);
+                    if tokio::fs::write(&tmp_path, &sync_data.config_toml).await.is_ok() {
+                        let _ = tokio::fs::rename(&tmp_path, &args.zurvan_config_path).await;
+                    }
+                    info!(hash = %sync_data.config_hash, "synced and hot-reloaded local Zurvan Core");
+                    last_hash = sync_data.config_hash;
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    let body = r.text().await.unwrap_or_default();
+                    warn!(status = %status, body = %body, "Zurvan Core rejected synced config; keeping previous config on disk");
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to reach local Zurvan Core reload endpoint");
+                }
             }
         }
     }

@@ -1240,6 +1240,7 @@ export const systemApi = {
   zurvanReleases: (refresh = false) =>
     apiFetch<{
       panel_version: string;
+      panel_uptime_secs?: number;
       core_version: string;
       repo_url?: string;
       latest_tag?: string | null;

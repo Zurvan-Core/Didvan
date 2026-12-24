@@ -32,7 +32,8 @@ export function OverviewPage({
   } = useQuery({
     queryKey: ["zurvan-releases"],
     queryFn: () => systemApi.zurvanReleases(false),
-    staleTime: 5 * 60 * 1000,
+    staleTime: 25 * 1000,
+    refetchInterval: 30_000,
   });
   const [coreModalOpen, setCoreModalOpen] = useState(false);
   const [switchingTag, setSwitchingTag] = useState<string | null>(null);
@@ -268,6 +269,8 @@ export function OverviewPage({
             <span>TX {latestHost ? formatRate(latestHost.net_tx_bytes_per_sec) : "0 B/s"}</span>
             <span>{t("overview.openDescriptors")}: {latestHost?.open_fds ?? 0}</span>
             <span>{t("overview.hostUptime")}: {latestHost ? formatUptime(latestHost.uptime_secs) : "--"}</span>
+            <span>{isFa ? "آپتایم پنل" : "Panel uptime"}: {versionInfo?.panel_uptime_secs != null ? formatUptime(versionInfo.panel_uptime_secs) : "--"}</span>
+            <span>{isFa ? "آپتایم هسته" : "Core uptime"}: {status?.health?.uptime_secs != null ? formatUptime(status.health.uptime_secs) : "--"}</span>
           </div>
         </Card>
       </motion.div>

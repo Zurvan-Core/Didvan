@@ -620,6 +620,12 @@ pub async fn agent_traffic_report(
             );
         }
     }
+    if node_up == 0 && node_down == 0 {
+        for item in &req.inbounds {
+            node_up = node_up.saturating_add(item.bytes_up);
+            node_down = node_down.saturating_add(item.bytes_down);
+        }
+    }
     if node_up > 0 || node_down > 0 {
         let _ = state
             .db

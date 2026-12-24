@@ -25,6 +25,7 @@ pub struct AppState {
     pub acme_challenges: Arc<DashMap<String, String>>,
     pub passkey_challenges: Arc<DashMap<String, (Option<Uuid>, Instant)>>,
     pub online_users_by_node: Arc<DashMap<String, (Instant, std::collections::BTreeMap<String, usize>)>>,
+    pub started_at: Instant,
 }
 
 impl AppState {
@@ -51,6 +52,7 @@ impl AppState {
             acme_challenges: Arc::new(DashMap::new()),
             passkey_challenges: Arc::new(DashMap::new()),
             online_users_by_node: Arc::new(DashMap::new()),
+            started_at: Instant::now(),
         }
     }
 
