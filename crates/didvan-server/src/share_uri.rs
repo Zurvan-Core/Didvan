@@ -231,11 +231,24 @@ fn push_transport_params(params: &mut Vec<String>, tr: &Value, net: &str) {
             if let Some(m) = json_str(tr, "mode") {
                 params.push(format!("mode={}", url_encode(m)));
             }
+            let mut extra = serde_json::Map::new();
             if let Some(xmux) = tr.get("xmux").filter(|v| v.is_object()) {
-                let extra = serde_json::json!({ "xmux": xmux });
-                if let Ok(extra_str) = serde_json::to_string(&extra) {
-                    params.push(format!("extra={}", url_encode(&extra_str)));
-                }
+                extra.insert("xmux".into(), xmux.clone());
+            }
+            let padding = [tr, &tr["extra"]].into_iter().find_map(|source| {
+                source
+                    .get("xPaddingBytes")
+                    .or_else(|| source.get("x_padding_bytes"))
+                    .filter(|value| value.is_string() || value.is_u64())
+            });
+            if let Some(value) = padding {
+                extra.insert("xPaddingBytes".into(), value.clone());
+            }
+            if !extra.is_empty() {
+                params.push(format!(
+                    "extra={}",
+                    url_encode(&Value::Object(extra).to_string())
+                ));
             }
         }
         "grpc" => {
@@ -1206,6 +1219,49 @@ mod tests {
             is_enabled: true,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    #[test]
+    fn xhttp_preserves_padding_and_xmux_in_one_extra_parameter() {
+        let sub = sample_sub();
+        let mut ib = base_inbound("vless", 443);
+        for (settings, expected) in [
+            (
+                serde_json::json!({
+                    "xmux": {"maxConcurrency": 2},
+                    "xPaddingBytes": "150-900",
+                    "extra": {"xPaddingBytes": "10-20", "private_key": "ignored"}
+                }),
+                serde_json::json!({"xmux": {"maxConcurrency": 2}, "xPaddingBytes": "150-900"}),
+            ),
+            (
+                serde_json::json!({"extra": {"x_padding_bytes": 128}}),
+                serde_json::json!({"xPaddingBytes": 128}),
+            ),
+            (
+                serde_json::json!({"xmux": {"maxConnections": 3}}),
+                serde_json::json!({"xmux": {"maxConnections": 3}}),
+            ),
+            (serde_json::json!({"xPaddingBytes": false}), Value::Null),
+        ] {
+            let mut transport = settings;
+            transport["type"] = Value::String("xhttp".into());
+            ib.transport_json = transport.to_string();
+            let item = build_single_share_uri("example.org", &sub, &ib);
+            let extra: Vec<_> = item
+                .uri
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .split('&')
+                .filter_map(|s| s.strip_prefix("extra="))
+                .collect();
+            if expected.is_null() {
+                assert!(extra.is_empty());
+            } else {
+                assert_eq!(extra, [url_encode(&expected.to_string())]);
+            }
         }
     }
 
