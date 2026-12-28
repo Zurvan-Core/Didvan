@@ -125,6 +125,16 @@ impl ZurvanSupervisor {
 
         guard.state = SupervisorState::Starting;
         let mut cmd = Command::new(&self.binary_path);
+        for name in [
+            "DIDVAN_MASTER_KEY",
+            "DIDVAN_PROBES",
+            "DIDVAN_PROBE_KEY",
+            "DIDVAN_INIT_PASSWORD",
+            "DIDVAN_ZURVAN_TOKEN",
+            "DIDVAN_API_KEY",
+        ] {
+            cmd.env_remove(name);
+        }
         cmd.args(["run", "-c", &self.config_path])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

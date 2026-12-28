@@ -1,0 +1,7 @@
+ALTER TABLE tunnel_peers ADD COLUMN protocol INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE tunnel_checks (
+    tunnel_id TEXT PRIMARY KEY NOT NULL REFERENCES tunnels(id) ON DELETE CASCADE,
+    revision TEXT NOT NULL,
+    probe INTEGER NOT NULL DEFAULT 0,
+    observation TEXT NOT NULL DEFAULT '{}'
+);

@@ -1,6 +1,6 @@
 # Inbound Protocols
 
-Didvan provides full configuration, live multi-user sync, and Share URI generation for **Zurvan Core Build 83** inbounds through the 6-tab **Add / Edit Inbound** modal.
+Didvan provides full configuration, live multi-user sync, and Share URI generation for **`Zurvan`** inbounds through the 6-tab **Add / Edit Inbound** modal.
 
 ---
 
@@ -35,10 +35,16 @@ For `VLESS`, `VMess`, and `Trojan`:
 - **WebSocket (`ws`):** Custom `path`, `host`, `early_data_header`, and `max_early_data` (0-RTT `?ed=`).
 - **HTTPUpgrade (`http-upgrade`):** Lightweight HTTP/1.1 upgrade with custom `path` and `host`.
 - **gRPC (`grpc`):** Custom `service_name`, `authority`, and `multi_mode`.
-- **XHTTP (`xhttp`):** SplitHTTP with `path`, `host`, `mode` (`auto`, `packet-up`, `stream-up`, `stream-one`), `sc_max_each_post_bytes`, and `xmux`.
+- **XHTTP (`xhttp`)** supports `path`, `host`, `mode`, `sc_max_each_post_bytes`, `xmux` and `xPaddingBytes`. For Split-IP select `packet-up` or `stream-up`. Reserve `auto` and `stream-one` for standalone XHTTP.
 - **mKCP (`mkcp`) & Meek (`meek`):** UDP mKCP (`mtu`, `seed`) and HTTP polling Meek (`url`, `host`, `path`).
 
 ---
+
+### Managed Split-IP in the development build
+
+For VLESS over HTTP/2, the upload settings are at the root of decoded `transport_json`. Select distinct node UUIDs in `node_pair.upload` and `node_pair.download`. The upload address comes from `share_host_override` with the custom address strategy. Set `download_settings.server` to the second IP. Options include `port`, `path`, `host`, `server_name`, `xmux` and `xPaddingBytes`. An omitted download port or path inherits the upload value.
+
+The root of decoded `tls_json` configures A. An optional complete `download` object configures B. Without it the nodes share an identity. Keep private keys out of transport settings and client exports. Host overrides affect advertised endpoints only. See [example payloads and listener requirements](split-ip.md#independent-node-settings).
 
 ## Automatic TLS Certificate Handling
 

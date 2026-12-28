@@ -1,3 +1,4 @@
+import { useCoreActions } from "@/components/core-actions";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import {
   createRootRoute,
@@ -11,13 +12,11 @@ import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { type ComponentType, lazy, Suspense, useEffect, useState } from "react";
 import { Toaster, toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
-import { CommandPalette } from "@/components/command-palette";
 import { useTelemetry } from "@/hooks/useTelemetry";
 import { api, getBasePath, setCsrfToken, stripBasePath } from "@/lib/api";
 import { I18nProvider, useI18n } from "@/lib/i18n";
 import { PAGE_VARIANTS } from "@/lib/motion";
 import { AuthPage } from "@/pages/AuthPage";
-import { OverviewPage } from "@/pages/OverviewPage";
 
 const CHUNK_RELOAD_KEY = "didvan_chunk_reload_at";
 
@@ -63,8 +62,11 @@ function lazyWithReload<T extends ComponentType<any>>(
   });
 }
 
-const QualityControlPage = lazyWithReload(() =>
-  import("@/pages/QualityControlPage").then((m) => ({ default: m.QualityControlPage })),
+const OverviewPage = lazyWithReload(() =>
+  import("@/pages/OverviewPage").then((m) => ({ default: m.OverviewPage })),
+);
+const CommandPalette = lazyWithReload(() =>
+  import("@/components/command-palette").then((m) => ({ default: m.CommandPalette })),
 );
 const InboundsPage = lazyWithReload(() =>
   import("@/pages/InboundsPage").then((m) => ({ default: m.InboundsPage })),
@@ -81,9 +83,16 @@ const ConfigIdePage = lazyWithReload(() =>
 const UsersPage = lazyWithReload(() =>
   import("@/pages/UsersPage").then((m) => ({ default: m.UsersPage })),
 );
+const WorkersPage = lazyWithReload(() =>
+  import("@/pages/WorkersPage").then((m) => ({ default: m.WorkersPage })),
+);
+const HostsPage = lazyWithReload(() => import("@/pages/HostsPage").then((m) => ({ default: m.HostsPage })));
+const TunnelsPage = lazyWithReload(() => import("@/pages/TunnelsPage").then((m) => ({ default: m.TunnelsPage })));
 const NodesPage = lazyWithReload(() =>
   import("@/pages/NodesPage").then((m) => ({ default: m.NodesPage })),
 );
+const RatesPage = lazyWithReload(() => import("@/pages/RatesPage").then(m=>({default:m.RatesPage})));
+const SubscriptionsPage = lazyWithReload(() => import("@/pages/SubscriptionsPage").then(m=>({default:m.SubscriptionsPage})));
 const OperationsPage = lazyWithReload(() =>
   import("@/pages/OperationsPage").then((m) => ({ default: m.OperationsPage })),
 );
@@ -107,6 +116,9 @@ const SecurityPage = lazyWithReload(() =>
 );
 const GroupsPage = lazyWithReload(() =>
   import("@/pages/GroupsPage").then((m) => ({ default: m.GroupsPage })),
+);
+const QualityControlPage = lazyWithReload(() =>
+  import("@/pages/QualityControlPage").then((m) => ({ default: m.QualityControlPage })),
 );
 const ZurvanPage = lazyWithReload(() =>
   import("@/pages/ZurvanPage").then((m) => ({ default: m.ZurvanPage })),
@@ -134,8 +146,9 @@ function RootLayout() {
   const rawPathname = useRouterState({ select: (s) => s.location.pathname });
   const pathname = stripBasePath(rawPathname);
 
-  if (rawPathname.startsWith("/sub/")) {
-    const token = decodeURIComponent(rawPathname.slice("/sub/".length).split("/")[0] ?? "");
+  if (rawPathname.startsWith("/sub/") || rawPathname.startsWith("/portal/")) {
+    const prefix = rawPathname.startsWith("/sub/") ? "/sub/" : "/portal/";
+    const token = decodeURIComponent(rawPathname.slice(prefix.length).split("/")[0] ?? "");
     return (
       <Suspense fallback={<PageSkeleton />}>
         <PublicPortalPage token={token} />
@@ -159,6 +172,17 @@ function AuthenticatedLayout({ pathname }: { pathname: string }) {
   const { t } = useI18n();
   const [cmdOpen, setCmdOpen] = useState(false);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const { data: authStatus, isLoading, refetch } = useQuery({
     queryKey: ["auth-status"],
     queryFn: api.authStatus,
@@ -171,7 +195,13 @@ function AuthenticatedLayout({ pathname }: { pathname: string }) {
   }, [authStatus?.csrf_token]);
 
   const authenticated = Boolean(authStatus?.authenticated && authStatus.admin);
+  const { data: myPerms } = useQuery({
+    queryKey: ["auth-permissions"],
+    queryFn: api.myPermissions,
+    enabled: authenticated,
+  });
   const telemetry = useTelemetry(authenticated);
+  const core = useCoreActions(authenticated, pathname === "/");
 
   if (isLoading || !authStatus) {
     return (
@@ -211,20 +241,30 @@ function AuthenticatedLayout({ pathname }: { pathname: string }) {
     }
   };
 
+  const hasPerm = (section: string) =>
+    authStatus.admin?.role === "super_admin" ||
+    myPerms?.permissions?.[section] === "read" ||
+    myPerms?.permissions?.[section] === "write";
+
   const renderPage = () => {
     if (pathname === "/inbounds") return <InboundsPage />;
     if (pathname === "/groups") return <GroupsPage />;
     if (pathname === "/outbounds") return <OutboundsPage />;
     if (pathname === "/routing") return <RoutingPage />;
     if (pathname === "/config") return <ConfigIdePage />;
-    if (pathname === "/subscriptions" || pathname === "/users") return <UsersPage />;
+    if (pathname === "/traffic-rates") return <RatesPage />;
+    if (pathname === "/subscriptions") return <SubscriptionsPage />;
     if (pathname === "/users") return <UsersPage />;
     if (pathname === "/nodes") return <NodesPage />;
+    if (pathname === "/tunnels" && authStatus.admin?.role === "super_admin") return <TunnelsPage />;
+    if (pathname === "/hosts" && hasPerm("hosts")) return <HostsPage />;
+    if (pathname === "/workers" && authStatus.admin?.role === "super_admin") return <WorkersPage />;
     if (pathname === "/operations") return <OperationsPage />;
     if (pathname === "/system") return <SystemPage />;
     if (pathname === "/settings") return <PanelSettingsPage />;
     if (pathname === "/api-keys") return <ApiKeysPage />;
     if (pathname === "/api-docs") return <ApiDocsPage />;
+    if (pathname === "/quality-control" && authStatus.admin?.role === "super_admin") return <QualityControlPage />;
     if (pathname === "/zurvan") return <ZurvanPage />;
     if (pathname === "/security") {
       return (
@@ -236,12 +276,13 @@ function AuthenticatedLayout({ pathname }: { pathname: string }) {
         />
       );
     }
-    if (pathname === "/quality-control") return <QualityControlPage />;
     return (
       <OverviewPage
+        core={core}
         latestHost={telemetry.latestHost}
         hostHistory={telemetry.hostHistory}
         zurvanMetrics={telemetry.zurvanMetrics}
+        onNavigate={navigateTo}
       />
     );
   };
@@ -251,6 +292,7 @@ function AuthenticatedLayout({ pathname }: { pathname: string }) {
       <AppShell
         currentPath={pathname}
         admin={authStatus.admin}
+        permissions={myPerms?.permissions}
         wsConnected={telemetry.connected}
         onNavigate={navigateTo}
         onOpenCommand={() => setCmdOpen(true)}
@@ -270,36 +312,39 @@ function AuthenticatedLayout({ pathname }: { pathname: string }) {
         <Outlet />
       </AppShell>
 
-      <CommandPalette
-        open={cmdOpen}
-        onOpenChange={setCmdOpen}
-        onNavigate={navigateTo}
-        onRunKeygen={() => {
-          navigateTo("/zurvan");
-          toast.info(t("Opened Zurvan Credential Workshop"));
-        }}
-        onRestartCore={() => {
-          void api
-            .zurvanRestart()
-            .then(() => toast.success(t("Zurvan Core restarted")))
-            .catch((e: unknown) => toast.error(e instanceof Error ? e.message : t("Restart failed")));
-        }}
-      />
+      {cmdOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette admin={authStatus.admin}
+            open={cmdOpen}
+            onOpenChange={setCmdOpen}
+            onNavigate={navigateTo}
+            onRunKeygen={() => {
+              navigateTo("/zurvan");
+              toast.info(t("Opened Zurvan Credential Workshop"));
+            }}
+            onRestartCore={() => core.request("restart")}
+          />
+        </Suspense>
+      )}
+      {core.dialog}
     </>
   );
 }
 
 const rootRoute = createRootRoute({ component: RootLayout });
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: () => null });
-const qualityControlRoute = createRoute({ getParentRoute: () => rootRoute, path: "/quality-control", component: () => null });
 const inboundsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/inbounds", component: () => null });
 const groupsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/groups", component: () => null });
 const outboundsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/outbounds", component: () => null });
 const routingRoute = createRoute({ getParentRoute: () => rootRoute, path: "/routing", component: () => null });
 const configRoute = createRoute({ getParentRoute: () => rootRoute, path: "/config", component: () => null });
+const ratesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/traffic-rates", component: () => null });
 const subscriptionsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/subscriptions", component: () => null });
 const usersRoute = createRoute({ getParentRoute: () => rootRoute, path: "/users", component: () => null });
 const nodesRoute = createRoute({ getParentRoute: () => rootRoute, path: "/nodes", component: () => null });
+const tunnelsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/tunnels", component: () => null });
+const hostsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/hosts", component: () => null });
+const workersRoute = createRoute({ getParentRoute: () => rootRoute, path: "/workers", component: () => null });
 const operationsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/operations", component: () => null });
 const systemRoute = createRoute({ getParentRoute: () => rootRoute, path: "/system", component: () => null });
 const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: () => null });
@@ -307,20 +352,24 @@ const apiKeysRoute = createRoute({ getParentRoute: () => rootRoute, path: "/api-
 const apiDocsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/api-docs", component: () => null });
 const portalRoute = createRoute({ getParentRoute: () => rootRoute, path: "/portal/$token", component: () => null });
 const subRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sub/$token", component: () => null });
+const qualityControlRoute = createRoute({ getParentRoute: () => rootRoute, path: "/quality-control", component: () => null });
 const zurvanRoute = createRoute({ getParentRoute: () => rootRoute, path: "/zurvan", component: () => null });
 const securityRoute = createRoute({ getParentRoute: () => rootRoute, path: "/security", component: () => null });
 
 const routeTree = rootRoute.addChildren([
   indexRoute,
-  qualityControlRoute,
   inboundsRoute,
   groupsRoute,
   outboundsRoute,
   routingRoute,
   configRoute,
+  ratesRoute,
   subscriptionsRoute,
   usersRoute,
   nodesRoute,
+  tunnelsRoute,
+  hostsRoute,
+  workersRoute,
   operationsRoute,
   systemRoute,
   settingsRoute,
@@ -328,6 +377,7 @@ const routeTree = rootRoute.addChildren([
   apiDocsRoute,
   portalRoute,
   subRoute,
+  qualityControlRoute,
   zurvanRoute,
   securityRoute,
 ]);
@@ -355,7 +405,8 @@ function RouterErrorFallback({ error }: { error: unknown }) {
 const isPublicSub =
   typeof window !== "undefined" &&
   (Boolean((window as Window & { __DIDVAN_PUBLIC_SUB__?: boolean }).__DIDVAN_PUBLIC_SUB__) ||
-    window.location.pathname.startsWith("/sub/"));
+    window.location.pathname.startsWith("/sub/") ||
+    window.location.pathname.startsWith("/portal/"));
 
 const router = createRouter({
   routeTree,

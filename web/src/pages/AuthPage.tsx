@@ -222,7 +222,8 @@ export function AuthPage({
   version: string;
   onAuthenticated: (admin: AdminView) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const docsUrl = "https://github.com/Zurvan-Core/Didvan/tree/master/docs";
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [totpCode, setTotpCode] = useState("");
@@ -265,14 +266,41 @@ export function AuthPage({
         initial={{ opacity: 0, y: -8 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.28, ease: EASE_OUT }}
-        className="fixed top-6 start-7 z-20 flex items-center gap-3 select-none"
+        className="fixed top-6 inset-x-7 z-20 flex items-center justify-between gap-3 select-none"
       >
-        <img
-          src={`${getBasePath()}/logo.png`}
-          alt="Didvan"
-          className="h-9 w-9 object-contain"
-        />
-        <span className="text-base font-semibold tracking-tight text-[#FDFDFD]">Didvan</span>
+        <a
+          href={docsUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="flex items-center gap-3 text-[#FDFDFD] hover:opacity-90 transition-opacity duration-150"
+        >
+          <img
+            src={`${getBasePath()}/logo.png`}
+            alt={locale === "fa" ? "دیدوان" : "Didvan"}
+            className="h-9 w-9 object-contain"
+          />
+          <span className="text-base font-semibold tracking-tight text-[#FDFDFD]">
+            {locale === "fa" ? "دیدوان · Didvan" : "Didvan"}
+          </span>
+        </a>
+        <div className="flex items-center gap-2 text-xs">
+          <a
+            href={docsUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="rounded-lg bg-[#242424] hover:bg-[#2C2C2C] px-3 py-1.5 font-medium text-[#FDFDFD]/85 hover:text-[#FDFDFD] transition-[background-color,color] duration-150"
+          >
+            {t("shell.docs")}
+          </a>
+          <a
+            href="https://github.com/Zurvan-Core/Didvan"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hidden sm:inline-flex rounded-lg bg-[#242424] hover:bg-[#2C2C2C] px-3 py-1.5 font-mono text-[#FDFDFD]/80 hover:text-[#FDFDFD] transition-[background-color,color] duration-150"
+          >
+            GitHub
+          </a>
+        </div>
       </motion.div>
 
       <motion.div

@@ -5,23 +5,27 @@
 </p>
 
 <p align="center">
-  Self-hosted, single-binary proxy management control plane engineered from scratch in <strong>Rust</strong> and <strong>TypeScript 7</strong> natively for <a href="https://github.com/ZethRise/Zurvan"><strong>Zurvan Core</strong></a> — with wait-free hot reloads, multi-node edge fleet orchestration, scoped API keys, automated ACME TLS, and encrypted backups.
+  Self-hosted, single-binary proxy management control plane engineered from scratch in <strong>Rust</strong> and <strong>TypeScript 7</strong> natively for <a href="https://github.com/Zurvan-Core/Zurvan"><strong>Zurvan Core</strong></a> — with wait-free hot reloads, multi-node edge fleet orchestration, scoped API keys, automated ACME TLS, and encrypted backups.
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZethRise/Didvan"><img src="https://img.shields.io/badge/version-v0.1.1-007BB5?style=for-the-badge&logo=rust" alt="Version v0.1.1"></a>
-  <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/core-Zurvan%20Core-F08700?style=for-the-badge" alt="Powered by Zurvan Core"></a>
+  <a href="https://github.com/Zurvan-Core/Didvan"><img src="https://img.shields.io/badge/version-v0.1.1-007BB5?style=for-the-badge&logo=rust" alt="Version v0.1.1"></a>
+  <a href="https://github.com/Zurvan-Core/Zurvan"><img src="https://img.shields.io/badge/core-Zurvan%20Core-F08700?style=for-the-badge" alt="Powered by Zurvan Core"></a>
   <a href="#architecture"><img src="https://img.shields.io/badge/stack-Rust%20%7C%20TypeScript%207-1D1D1D?style=for-the-badge" alt="Rust and TypeScript 7"></a>
-  <a href="https://github.com/ZethRise/Didvan/stargazers"><img src="https://img.shields.io/github/stars/ZethRise/Didvan?style=for-the-badge&color=007BB5" alt="GitHub Stars"></a>
+  <a href="https://github.com/Zurvan-Core/Didvan/stargazers"><img src="https://img.shields.io/github/stars/Zurvan-Core/Didvan?style=for-the-badge&color=007BB5" alt="GitHub Stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-6E6E6E?style=for-the-badge" alt="AGPL-3.0 License"></a>
 </p>
 
 > [!WARNING]
-> **v0.1.1** — **Didvan** is a purpose-built management panel for [Zurvan Core](https://github.com/ZethRise/Zurvan). It compiles the entire backend and React/TypeScript 7 web interface into a single memory-safe Rust binary with zero Node.js runtime on the server. it's STILL under development and exprimental. the project is formed and built with the help of AI Agents
+> **v0.1.1** — **Didvan** is a purpose-built management panel for [Zurvan Core](https://github.com/Zurvan-Core/Zurvan). It compiles the entire backend and React/TypeScript 7 web interface into a single memory-safe Rust binary with zero Node.js runtime on the server. it's STILL under development and exprimental. the project is formed and built with the help of AI Agents
+
+## Managed fleet preview
+
+Use matching development builds of [Zurvan](https://github.com/Zurvan-Core/Zurvan) and Didvan for durable traffic accounting, per-node access policies, managed tunnels, subscription migration and [independent XHTTP upload and download settings](docs/split-ip.md). The [upgrade notes](RELEASE.md) cover the database and agent transition. See the [Persian guide](README-fa.md), [HTTP API](docs/api-reference.md) and [operational roadmap](docs/roadmap/README.md).
 
 ## What Didvan does
 
-Didvan supervises [Zurvan Core](https://github.com/ZethRise/Zurvan) directly on the host and across remote edge servers, translating structured inbounds, clients, outbounds, split-DNS, and `.zrs` routing rules into canonical `zurvan.toml` configurations validated by `zurvan check` before applying wait-free `arc-swap` hot reloads with zero dropped sessions.
+Didvan supervises [Zurvan Core](https://github.com/Zurvan-Core/Zurvan) directly on the host and across remote edge servers, translating structured inbounds, clients, outbounds, split-DNS, and `.zrs` routing rules into canonical `zurvan.toml` configurations validated by `zurvan check` before applying wait-free `arc-swap` hot reloads with zero dropped sessions.
 
 ```text
 Web UI (React 19 + TS 7 embedded via rust-embed) / REST & API Key Clients / Prometheus
@@ -37,13 +41,13 @@ Web UI (React 19 + TS 7 embedded via rust-embed) / REST & API Key Clients / Prom
       Scheduled Backups)          arc-swap Hot Reload)     nftables · ACME TLS)
                                         │
                                         ▼
-                   Zurvan Core (https://github.com/ZethRise/Zurvan)
+                   Zurvan Core (https://github.com/Zurvan-Core/Zurvan)
 ```
 
 ## Highlights
 
 - **Single-Binary, Zero-Node Deployment**: The Vite + React 19 + TypeScript 7 frontend is compiled into `didvan-server` via `rust-embed`. Deploy one binary with SQLite WAL — no Node.js, Redis, or external database required.
-- **Native [Zurvan Core](https://github.com/ZethRise/Zurvan) Integration**:
+- **Native [Zurvan Core](https://github.com/Zurvan-Core/Zurvan) Integration**:
   - Automatically bootstraps a valid `zurvan.toml` and **auto-starts Zurvan Core** when `didvan-server` boots.
   - Native wrappers for `zurvan check`, `zurvan doctor`, `zurvan keygen` (UUID, X25519 REALITY, shortId, WireGuard, ML-KEM-768, SS-2022 PSK), `zurvan reality-check`, and wait-free `arc-swap` hot reloads with versioned revision history.
 - **Operator-First Proxy & Client Management**:
@@ -67,10 +71,10 @@ Web UI (React 19 + TS 7 embedded via rust-embed) / REST & API Key Clients / Prom
 
 ### One-line install (prebuilt release)
 
-Installs the latest prebuilt Linux `amd64` / `arm64` release binaries for both **Didvan** and **[Zurvan Core](https://github.com/ZethRise/Zurvan)** without compiling anything on your server. It automatically picks a random unused port (`10000–60000`), generates a random secret path and 32-byte `DIDVAN_MASTER_KEY`, creates a local SuperAdmin username and password on the server, installs the `didvan` CLI into `/usr/local/bin/didvan`, and starts `didvan.service`:
+Installs the latest prebuilt Linux `amd64` / `arm64` release binaries for both **Didvan** and **[Zurvan Core](https://github.com/Zurvan-Core/Zurvan)** without compiling anything on your server. It automatically picks a random unused port (`10000–60000`), generates a random secret path and 32-byte `DIDVAN_MASTER_KEY`, creates a local SuperAdmin username and password on the server, installs the `didvan` CLI into `/usr/local/bin/didvan`, and starts `didvan.service`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ZethRise/Didvan/master/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/Zurvan-Core/Didvan/master/install.sh | sudo bash
 ```
 
 ### `didvan` CLI
@@ -93,11 +97,11 @@ After installing, manage the panel directly from your terminal:
 
 - **Rust `1.90+`** (Edition 2024)
 - **Node.js + `pnpm`** (build-time only for compiling `web/dist`; not needed on target servers)
-- **[Zurvan Core](https://github.com/ZethRise/Zurvan)** (`zurvan` binary on `PATH` or configured via `DIDVAN_ZURVAN_BIN`)
+- **[Zurvan Core](https://github.com/Zurvan-Core/Zurvan)** (`zurvan` binary on `PATH` or configured via `DIDVAN_ZURVAN_BIN`)
 
 ```bash
 # 1. Clone the repository on your server
-git clone https://github.com/ZethRise/Didvan.git
+git clone https://github.com/Zurvan-Core/Didvan.git
 cd Didvan
 
 # 2. Build the embedded frontend bundle
@@ -138,7 +142,7 @@ Generate a `Provisioning` or `Full Admin` API key in **Panel Settings → API Ke
 | `DIDVAN_PANEL_PATH` | `/` | Optional secret base path prefix (e.g. `/x8k2p9`) |
 | `DIDVAN_IP_ALLOWLIST` | *(empty = allow all)* | Comma-separated operator IPs enforced on panel/API routes |
 | `DIDVAN_SECURE_COOKIES` | `false` | Set `true` when serving over HTTPS |
-| `DIDVAN_ZURVAN_BIN` | `zurvan` | Path to the [Zurvan Core](https://github.com/ZethRise/Zurvan) binary |
+| `DIDVAN_ZURVAN_BIN` | `zurvan` | Path to the [Zurvan Core](https://github.com/Zurvan-Core/Zurvan) binary |
 | `DIDVAN_ZURVAN_CONFIG` | `./zurvan.toml` | Canonical Zurvan configuration path |
 | `DIDVAN_ZURVAN_API` | `http://127.0.0.1:9090` | Local Zurvan REST API endpoint |
 | `DIDVAN_ZURVAN_TOKEN` | *(optional)* | Bearer token for Zurvan REST API if configured |
@@ -190,4 +194,4 @@ Didvan is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)
 ## Credits
 
 - Built and maintained by [ZethRise](https://github.com/ZethRise).
-- Engineered natively for **[Zurvan Core](https://github.com/ZethRise/Zurvan)**.
+- Engineered natively for **[Zurvan Core](https://github.com/Zurvan-Core/Zurvan)**.

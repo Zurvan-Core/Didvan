@@ -1,0 +1,10 @@
+ALTER TABLE nodes ADD COLUMN reset_monthly INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN cap_month TEXT NOT NULL DEFAULT '';
+CREATE TABLE node_events (
+    seq INTEGER PRIMARY KEY,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL
+);
+CREATE INDEX events_by_node ON node_events(node_id,seq);

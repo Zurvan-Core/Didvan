@@ -5,7 +5,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { Badge, Button, Card, Input } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
-import { getCsrfToken } from "@/lib/api";
+import { getCsrfToken, getBasePath } from "@/lib/api";
 import { EASE_OUT, SPRING_RAIL, SPRING_TACTILE } from "@/lib/motion";
 import { copyToClipboard } from "@/lib/utils";
 
@@ -58,7 +58,7 @@ const DOC_SECTIONS: DocSection[] = [
     tableHeaders: ["Prefix", "Auth", "Purpose"],
     tableRows: [
       ["/api/v1/*", "Session Cookie or API Key", "Control plane CRUD, Zurvan lifecycle, users, fleet, backups"],
-      ["/sub/{token}", "Public Token", "Auto-detecting Base64, Clash YAML, Sing-Box JSON, or Zurvan TOML"],
+      ["/sub/{token}", "Public Token", "Auto-detecting Base64, Clash YAML, Sing-Box JSON, Xray JSON, or Zurvan TOML"],
       ["/portal/{token}", "Public Token", "Client-facing mobile web portal with QR codes & usage"],
       ["/metrics", "Optional Network ACL", "Prometheus text exposition (CPU, RAM, users, nodes, bans)"],
     ],
@@ -119,10 +119,10 @@ const DOC_SECTIONS: DocSection[] = [
         method: "POST",
         path: "/api/v1/auth/api-key",
         title: "Sign In With API Key (API Only)",
-        summary: "Authenticates using a scoped API key without username or password, returning a 24-hour HttpOnly session cookie and CSRF token. You can also pass Authorization: Bearer <key> or X-API-Key: <key> directly on any endpoint.",
+        summary: "Only a full_admin key can start a browser session. Use Bearer authentication on the permitted endpoints for provisioning and node keys.",
         role: "Public",
         params: [
-          { field: "api_key", type: "string", required: "Yes", description: "Scoped API key (dv_live_...) generated in Panel Settings -> API Key Settings" },
+          { field: "api_key", type: "string", required: "Yes", description: "Full admin API key (dv_live_...) generated in Panel Settings -> API Key Settings" },
         ],
         curl: `curl -c cookies.txt -X POST http://127.0.0.1:8443/api/v1/auth/api-key \\\n  -H "Content-Type: application/json" \\\n  -d '{"api_key":"dv_live_YOUR_API_KEY"}'`,
         typescript: `const res = await fetch("/api/v1/auth/api-key", {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: JSON.stringify({ api_key: "dv_live_YOUR_API_KEY" }),\n});`,
@@ -134,16 +134,16 @@ const DOC_SECTIONS: DocSection[] = [
   {
     id: "zurvan-core",
     group: "Core Engine",
-    title: "Zurvan Core Lifecycle & Hot Reload",
+    title: "Zurvan Lifecycle & Hot Reload",
     intro:
-      "Control the local Zurvan Core process directly, validate TOML before applying, trigger wait-free arc-swap hot reloads with zero dropped active sessions, and invoke native CLI diagnostics (doctor, keygen, reality-check).",
+      "Control the local Zurvan process directly, validate TOML before applying, reload configuration, and invoke native CLI diagnostics (doctor, keygen, reality-check).",
     endpoints: [
       {
         id: "zurvan-start",
         method: "POST",
         path: "/api/v1/zurvan/start",
-        title: "Start Zurvan Core",
-        summary: "Bootstraps a valid default zurvan.toml if missing and spawns the supervised Zurvan Core process.",
+        title: "Start Zurvan",
+        summary: "Bootstraps a valid default zurvan.toml if missing and spawns the supervised Zurvan process.",
         role: "Admin",
         curl: `curl -b cookies.txt -X POST http://127.0.0.1:8443/api/v1/zurvan/start \\\n  -H "X-CSRF-Token: <csrf>"`,
         typescript: `await apiFetch("/zurvan/start", { method: "POST" });`,
@@ -202,7 +202,7 @@ const DOC_SECTIONS: DocSection[] = [
           { field: "tls_json", type: "string", required: "Yes", description: "JSON object for TLS / REALITY / PQC settings" },
           { field: "transport_json", type: "string", required: "Yes", description: "JSON object for ws, xhttp, grpc, or sing-mux" },
         ],
-        curl: `curl -b cookies.txt -X POST http://127.0.0.1:8443/api/v1/inbounds \\\n  -H "Content-Type: application/json" \\\n  -H "X-CSRF-Token: <csrf>" \\\n  -d '{"tag":"VLESS-443","protocol":"vless","listen":"0.0.0.0","port":443,"settings_json":"{\\"flow\\":\\"xtls-rprx-vision\\"}","tls_json":"{\\"security\\":\\"reality\\"}","transport_json":"{}","sniff_enabled":true,"is_enabled":true}'`,
+        curl: `curl -b cookies.txt -X POST http://127.0.0.1:8443/api/v1/inbounds \\\n  -H "Content-Type: application/json" \\\n  -H "X-CSRF-Token: <csrf>" \\\n  -d '{"tag":"VLESS-443","protocol":"vless","listen":"127.0.0.1","port":443,"settings_json":"{}","tls_json":"{}","transport_json":"{}","sniff_enabled":true,"is_enabled":true}'`,
         typescript: `await proxyApi.createInbound({ tag: "VLESS-443", protocol: "vless", listen: "0.0.0.0", port: 443, settings_json: "{}", tls_json: "{}", transport_json: "{}", sniff_enabled: true, is_enabled: true });`,
         rust: `client.post(format!("{base}/api/v1/inbounds")).json(&req).send().await?;`,
         response: `{\n  "id": "a7f2...",\n  "tag": "VLESS-443",\n  "protocol": "vless",\n  "port": 443,\n  "is_enabled": true\n}`,
@@ -241,7 +241,7 @@ const DOC_SECTIONS: DocSection[] = [
         method: "POST",
         path: "/api/v1/users",
         title: "Create a Client",
-        summary: "Provisions a client account, binds selected inbounds, and generates a unique sub_token.",
+        summary: "Select an enabled inbound. Optional node_ids fix the allocation. Reuse an operation_id UUID only for an identical request. Use traffic_limit_bytes instead of traffic_limit_gb for exact byte limits.",
         role: "Reseller",
         params: [
           { field: "username", type: "string", required: "Yes", description: "Unique client identifier (2–64 chars)" },
@@ -251,7 +251,7 @@ const DOC_SECTIONS: DocSection[] = [
           { field: "ip_limit", type: "i32", required: "Yes", description: "Concurrent IP cap (0 = unlimited)" },
           { field: "inbound_ids", type: "Uuid[]", required: "No", description: "Inbounds assigned to this client" },
         ],
-        curl: `curl -b cookies.txt -X POST http://127.0.0.1:8443/api/v1/users \\\n  -H "Content-Type: application/json" \\\n  -H "X-CSRF-Token: <csrf>" \\\n  -d '{"username":"alice","traffic_limit_gb":100,"expire_days":30,"ip_limit":2,"reset_strategy":"monthly","inbound_ids":[]}'`,
+        curl: `curl -b cookies.txt -X POST http://127.0.0.1:8443/api/v1/users \\\n  -H "Content-Type: application/json" \\\n  -H "X-CSRF-Token: <csrf>" \\\n  -d '{"username":"alice","traffic_limit_gb":100,"expire_days":30,"ip_limit":2,"reset_strategy":"monthly","inbound_ids":["<inbound-uuid>"]}'`,
         typescript: `const client = await opsApi.createUser({ username: "alice", traffic_limit_gb: 100, expire_days: 30, ip_limit: 2, reset_strategy: "monthly", inbound_ids: [] });`,
         rust: `client.post(format!("{base}/api/v1/users")).json(&payload).send().await?;`,
         response: `{\n  "id": "9c1e...",\n  "username": "alice",\n  "status": "active",\n  "sub_token": "rP4nQ..."\n}`,
@@ -664,7 +664,8 @@ function EndpointBlock({
 }
 
 export function ApiDocsPage() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const externalDocsUrl = "https://github.com/Zurvan-Core/Didvan/blob/master/docs/api-reference.md";
   const [activeId, setActiveId] = useState<string>(DOC_SECTIONS[0].id);
   const [playgroundAuthMode, setPlaygroundAuthMode] = useState<"session" | "api_key">("session");
   const [playgroundApiKey, setPlaygroundApiKey] = useState("");
@@ -675,18 +676,29 @@ export function ApiDocsPage() {
   return (
     <div className="flex flex-col lg:flex-row gap-6 xl:gap-8 items-start w-full">
       <aside className="w-full lg:w-[240px] xl:w-[260px] shrink-0 lg:sticky lg:top-20 space-y-5">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 text-sm font-semibold text-[#FDFDFD]">
-            <BookOpen className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
-            {t("API Reference")}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#FDFDFD]">
+              <BookOpen className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
+              {t("API Reference")}
+            </div>
+            <a
+              href={getBasePath() + "/api/v1/openapi.json"}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-xs font-mono text-[#007BB5] hover:underline"
+            >
+              OpenAPI <ExternalLink className="h-3 w-3" />
+            </a>
           </div>
           <a
-            href="/api/v1/openapi.json"
+            href={externalDocsUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-xs font-mono text-[#007BB5] hover:underline"
+            className="inline-flex items-center gap-1.5 text-xs text-[#FDFDFD]/75 hover:text-[#007BB5] transition-[color] duration-150"
           >
-            OpenAPI <ExternalLink className="h-3 w-3" />
+            <span>{locale === "fa" ? "مستندات کامل در GitHub" : "Full Guide on GitHub"}</span>
+            <ExternalLink className="h-3 w-3 shrink-0" />
           </a>
         </div>
 

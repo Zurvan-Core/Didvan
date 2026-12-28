@@ -30,14 +30,15 @@ export function CopyableField({
   };
 
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-1.5 min-w-0">
       <div className="text-xs font-medium text-[#FDFDFD]/75">{label}</div>
-      <div className="flex items-center rounded-lg border border-[#6E6E6E]/40 bg-[#161616] overflow-hidden focus-within:border-[#007BB5] transition-[border-color] duration-150">
+      <div className="flex min-w-0 items-center rounded-lg border border-[#6E6E6E]/40 bg-[#161616] overflow-hidden focus-within:border-[#007BB5] transition-[border-color] duration-150">
         <input
           readOnly
+          dir={mono ? "ltr" : undefined}
           value={value}
           className={cn(
-            "w-full bg-transparent px-3 py-2 text-xs text-[#FDFDFD] focus:outline-none",
+            "w-full min-w-0 bg-transparent px-3 py-2 text-xs text-[#FDFDFD] focus:outline-none truncate",
             mono && "font-mono",
           )}
         />
@@ -46,7 +47,7 @@ export function CopyableField({
           whileTap={{ scale: 0.92 }}
           transition={SPRING_TACTILE}
           onClick={onCopy}
-          className="px-3 py-2 text-[#FDFDFD]/70 hover:text-[#007BB5] border-s border-[#6E6E6E]/35 transition-[color] duration-150 cursor-pointer"
+          className="shrink-0 px-3 py-2 text-[#FDFDFD]/70 hover:text-[#007BB5] border-s border-[#6E6E6E]/35 transition-[color] duration-150 cursor-pointer"
           aria-label={`Copy ${label}`}
         >
           <AnimatePresence mode="wait" initial={false}>

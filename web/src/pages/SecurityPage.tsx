@@ -1,3 +1,4 @@
+import {OperatorAccess} from "@/components/management";
 import { useI18n } from "@/lib/i18n";
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { useQuery } from "@tanstack/react-query";
@@ -19,7 +20,8 @@ export function SecurityPage({
   currentAdmin: AdminView;
   onAdminUpdated: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const fa = locale === "fa";
   const { data: admins, refetch: refetchAdmins } = useQuery({
     queryKey: ["admins"],
     queryFn: api.listAdmins,
@@ -215,10 +217,16 @@ export function SecurityPage({
               ) : (
                 <ShieldAlert className="h-4 w-4 text-[#F08700]" strokeWidth={1.75} />
               )}
-              Two-Factor Authentication
+              {fa ? "احراز هویت دو مرحله‌ای (2FA)" : "Two-Factor Authentication"}
             </div>
             <Badge tone={currentAdmin.totp_enabled ? "blue" : "orange"}>
-              {currentAdmin.totp_enabled ? "Enabled" : "Disabled"}
+              {currentAdmin.totp_enabled
+                ? fa
+                  ? "فعال"
+                  : "Enabled"
+                : fa
+                  ? "غیرفعال"
+                  : "Disabled"}
             </Badge>
           </div>
           <p className="text-xs text-[#6E6E6E] leading-relaxed">{t("Require RFC 6238 authenticator codes on sign-in with 8 encrypted single-use recovery codes.")}</p>
@@ -268,6 +276,7 @@ export function SecurityPage({
 
       <motion.div variants={STAGGER_ITEM}>
         <Card className="p-5 space-y-3">
+          {currentAdmin.role==="super_admin"&&<OperatorAccess admins={admins??[]}/>}
           <div className="text-sm font-medium">{t("Operator Accounts")}</div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-start">
@@ -326,7 +335,13 @@ export function SecurityPage({
                 className="h-8 w-48 text-xs"
               />
               <Button size="sm" onClick={handleRegisterPasskey} disabled={registeringPasskey}>
-                {registeringPasskey ? "Waiting..." : "Register Passkey"}
+                {registeringPasskey
+                  ? fa
+                    ? "در انتظار..."
+                    : "Waiting..."
+                  : fa
+                    ? "ثبت کلید امنیتی"
+                    : "Register Passkey"}
               </Button>
             </div>
           </div>

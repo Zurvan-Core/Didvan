@@ -1,7 +1,16 @@
+pub mod activity;
+pub mod controls;
+pub mod cores;
+pub mod fleet;
+pub mod hosts;
+pub mod management;
 pub mod ops;
 pub mod proxy;
+pub mod rating;
+mod snapshot;
 pub mod system;
 pub mod vault;
+pub mod workers;
 
 use std::str::FromStr;
 
@@ -75,11 +84,30 @@ pub struct Database {
 }
 
 impl Database {
+    pub fn writer_lock(url: &str, wait: bool) -> Result<Option<std::fs::File>, DbError> {
+        let options = SqliteConnectOptions::from_str(url)?;
+        if options.get_filename() == std::path::Path::new(":memory:") {
+            return Ok(None);
+        }
+        let lock = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(options.get_filename())
+            .map_err(sqlx::Error::Io)?;
+        if wait {
+            lock.lock().map_err(sqlx::Error::Io)?;
+        } else {
+            lock.try_lock()
+                .map_err(|e| DbError::InvalidData(format!("controller writer unavailable: {e}")))?;
+        }
+        Ok(Some(lock))
+    }
+
     pub async fn connect(database_url: &str) -> Result<Self, DbError> {
         let options = SqliteConnectOptions::from_str(database_url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
+            .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
             .busy_timeout(std::time::Duration::from_secs(5));
 
@@ -150,8 +178,22 @@ impl Database {
         &self,
     ) -> Result<
         Vec<(
-            String, String, String, String, String, i64, i64, String, String,
-            Option<i64>, Option<String>, Option<String>, String, Option<String>, String, String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            String,
         )>,
         DbError,
     > {
@@ -241,11 +283,10 @@ impl Database {
         rule_count: i64,
         now_ts: &str,
     ) -> Result<(), DbError> {
-        let existing: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM rule_sets WHERE tag = ?1")
-                .bind(tag)
-                .fetch_optional(&self.pool)
-                .await?;
+        let existing: Option<(String,)> = sqlx::query_as("SELECT id FROM rule_sets WHERE tag = ?1")
+            .bind(tag)
+            .fetch_optional(&self.pool)
+            .await?;
         if existing.is_some() {
             sqlx::query(
                 "UPDATE rule_sets SET local_path = ?1, format = 'zrs', rule_count = ?2, updated_at = ?3 WHERE tag = ?4",
@@ -410,7 +451,10 @@ impl Database {
         })
     }
 
-    pub async fn get_admin_by_username(&self, username: &str) -> Result<Option<AdminRecord>, DbError> {
+    pub async fn get_admin_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<AdminRecord>, DbError> {
         let row = sqlx::query(
             "SELECT id, username, password_hash, role, totp_secret_enc, totp_enabled, \
              recovery_codes_enc, is_active, last_login_at, created_at, updated_at \

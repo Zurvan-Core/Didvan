@@ -165,21 +165,42 @@ fn infer_location(tag: &str, remark: &str, node_country: Option<&str>) -> (Strin
     let candidates: &[(&str, &str, &[&str])] = &[
         ("CA", "Canada", &["ca-", "ca ", "canada", "🇨🇦", "کانادا"]),
         ("FR", "France", &["fr-", "fr ", "france", "🇫🇷", "فرانسه"]),
-        ("UK", "United Kingdom", &["uk-", "uk ", "gb-", "britain", "🇬🇧", "انگلیس"]),
-        ("DE", "Germany", &["de-", "edge-de", "germany", "🇩🇪", "آلمان"]),
-        ("NL", "Netherlands", &["nl-", "edge-nl", "netherlands", "🇳🇱", "هلند"]),
-        ("PL", "Poland", &["pl-", "edge-pl", "poland", "🇵🇱", "لهستان"]),
-        ("US", "United States", &["us-", "us ", "usa", "🇺🇸", "آمریکا"]),
+        (
+            "UK",
+            "United Kingdom",
+            &["uk-", "uk ", "gb-", "britain", "🇬🇧", "انگلیس"],
+        ),
+        (
+            "DE",
+            "Germany",
+            &["de-", "edge-de", "germany", "🇩🇪", "آلمان"],
+        ),
+        (
+            "NL",
+            "Netherlands",
+            &["nl-", "edge-nl", "netherlands", "🇳🇱", "هلند"],
+        ),
+        (
+            "PL",
+            "Poland",
+            &["pl-", "edge-pl", "poland", "🇵🇱", "لهستان"],
+        ),
+        (
+            "US",
+            "United States",
+            &["us-", "us ", "usa", "🇺🇸", "آمریکا"],
+        ),
         ("TR", "Turkey", &["tr-", "tr ", "turkey", "🇹🇷", "ترکیه"]),
         ("FI", "Finland", &["fi-", "fi ", "finland", "🇫🇮", "فنلاند"]),
-        ("SG", "Singapore", &["sg-", "sg ", "singapore", "🇸🇬", "سنگاپور"]),
+        (
+            "SG",
+            "Singapore",
+            &["sg-", "sg ", "singapore", "🇸🇬", "سنگاپور"],
+        ),
         ("AE", "UAE", &["ae-", "ae ", "dubai", "🇦🇪", "امارات"]),
     ];
     for (code, label, needles) in candidates {
-        if needles
-            .iter()
-            .any(|n| t.contains(n) || remark.contains(n))
-        {
+        if needles.iter().any(|n| t.contains(n) || remark.contains(n)) {
             return ((*code).to_owned(), (*label).to_owned());
         }
     }
@@ -232,7 +253,11 @@ fn infer_transport(tag: &str, remark: &str, transport_json: &str, tls_json: &str
         }
     }
     if t.contains("xhttp") || r.contains("xhttp") {
-        if has_reality { "XHTTP REALITY".to_owned() } else { "XHTTP".to_owned() }
+        if has_reality {
+            "XHTTP REALITY".to_owned()
+        } else {
+            "XHTTP".to_owned()
+        }
     } else if t.contains("httpupgrade") || r.contains("httpupgrade") {
         "HTTPUpgrade".to_owned()
     } else if t.contains("-ws") || t.contains(" ws") || r.contains(" ws") {
@@ -256,9 +281,10 @@ fn pct(part: u64, total: u64) -> f64 {
 
 pub async fn quality_control_report(
     State(state): State<AppState>,
-    _auth: AuthContext,
+    auth: AuthContext,
     Query(query): Query<QualityControlQuery>,
 ) -> Result<Json<QualityControlReport>, ApiError> {
+    auth.require_role(didvan_shared::AdminRole::SuperAdmin)?;
     let window = match query.window.as_deref().unwrap_or("7d") {
         "24h" => "24h",
         "7d" => "7d",
@@ -269,9 +295,13 @@ pub async fn quality_control_report(
 
     let now = Utc::now();
     let cutoff_ts: Option<String> = match window {
-        "24h" => Some((now - Duration::hours(24)).format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-        "7d" => Some((now - Duration::days(7)).format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-        "30d" => Some((now - Duration::days(30)).format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        "24h" => Some(
+            (now - Duration::hours(24))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
+        ),
+        "7d" => Some((now - Duration::days(6)).format("%Y-%m-%d").to_string()),
+        "30d" => Some((now - Duration::days(29)).format("%Y-%m-%d").to_string()),
         _ => None,
     };
     let trend_resolution = if window == "24h" { "hourly" } else { "daily" };
@@ -425,7 +455,11 @@ pub async fn quality_control_report(
             protocol: ib.protocol.clone(),
             transport,
             location: loc_code,
-            path_type: if is_tun { "tunnel".to_owned() } else { "direct".to_owned() },
+            path_type: if is_tun {
+                "tunnel".to_owned()
+            } else {
+                "direct".to_owned()
+            },
             port: ib.port,
             is_enabled: ib.is_enabled,
             period_up_bytes: p_up,
@@ -500,14 +534,16 @@ pub async fn quality_control_report(
 
     let mut protocol_rows: Vec<ProtocolQualityRow> = proto_agg
         .into_iter()
-        .map(|(label, (protocol, transport, p_b, cnt))| ProtocolQualityRow {
-            label,
-            protocol,
-            transport,
-            period_bytes: p_b,
-            share_pct: pct(p_b, total_period_bytes),
-            inbound_count: cnt,
-        })
+        .map(
+            |(label, (protocol, transport, p_b, cnt))| ProtocolQualityRow {
+                label,
+                protocol,
+                transport,
+                period_bytes: p_b,
+                share_pct: pct(p_b, total_period_bytes),
+                inbound_count: cnt,
+            },
+        )
         .collect();
     protocol_rows.sort_by(|a, b| b.period_bytes.cmp(&a.period_bytes));
 

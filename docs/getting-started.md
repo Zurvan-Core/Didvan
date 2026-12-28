@@ -1,8 +1,10 @@
 # Getting Started
 
-**Didvan** is a self-hosted, single-binary proxy control plane built natively for **Zurvan Core (Build 83+)** in **Rust** and **TypeScript 7 + React 19 + Vite**.
+**Didvan** (`دیدوان`) is a self-hosted, single-binary Rust proxy control plane with an embedded **React 19 + TypeScript + Vite** web interface, built natively for **[Zurvan](https://github.com/Zurvan-Core/Zurvan)**.
 
----
+## Managed build
+
+Use the paired [Didvan build instructions](../RELEASE.md) and [Zurvan build instructions](https://github.com/Zurvan-Core/Zurvan/blob/master/RELEASE.md). The managed Linux installation needs the matching zurvan and zurvan-reality executables. Use a test database and persistent per-node ledgers. See [environment variables](configuration-env.md) and [RustOps deployment](../RUSTOPS.md).
 
 ## Requirements
 
@@ -19,13 +21,13 @@
 
 ### Public Repository
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ZethRise/Didvan/master/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/Zurvan-Core/Didvan/master/install.sh | sudo bash
 ```
 
 ### Private Repository (GitHub Token)
 ```bash
 TOKEN=$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill | awk -F= '/^password=/{print $2}') \
-  && curl -fsSL -H "Authorization: Bearer $TOKEN" https://raw.githubusercontent.com/ZethRise/Didvan/master/install.sh \
+  && curl -fsSL -H "Authorization: Bearer $TOKEN" https://raw.githubusercontent.com/Zurvan-Core/Didvan/master/install.sh \
   | sudo GITHUB_TOKEN="$TOKEN" bash
 ```
 
@@ -64,6 +66,6 @@ Re-run the same installer command to upgrade both `didvan-server` and `zurvan` C
 
 ## First Login
 
-1. Open the **Panel URL** printed at the end of installation (e.g., `https://<server-ip>:<port>/<stealth-path>`).
-2. Create the initial `SuperAdmin` account on the onboarding screen.
-3. Navigate to **Inbounds** to create your first Zurvan Build 83 listener, then **Users** to provision client accounts and copy their subscription links.
+1. Open your panel URL (e.g., `http://127.0.0.1:8443` or `https://<domain>:<port>/<secret-path>`).
+2. Create the initial `SuperAdmin` account on the onboarding screen (or sign in with `DIDVAN_INIT_USERNAME` / `DIDVAN_INIT_PASSWORD`).
+3. Navigate to **Inbounds** to configure your first listener, **Routing &amp; Outbounds** to review node-scoped rules, and **Clients** to provision accounts and share `/sub/{token}` or `/portal/{token}` links.

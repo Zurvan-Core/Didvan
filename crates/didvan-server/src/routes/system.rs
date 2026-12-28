@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chrono::{Duration as ChronoDuration, Utc};
 use didvan_db::{Database, SecretVault};
@@ -42,7 +42,13 @@ pub async fn create_api_key(
     if req.name.trim().is_empty() {
         return Err(ApiError::BadRequest("API key name is required".to_owned()));
     }
-    if !matches!(req.scope.as_str(), "read_only" | "provisioning" | "full_admin") {
+    if req.name.starts_with("edge:") && req.scope != "read_only" {
+        return Err(ApiError::BadRequest("edge keys must use read_only".into()));
+    }
+    if !matches!(
+        req.scope.as_str(),
+        "read_only" | "provisioning" | "full_admin"
+    ) {
         return Err(ApiError::BadRequest("invalid API key scope".to_owned()));
     }
 
@@ -55,7 +61,50 @@ pub async fn create_api_key(
         .db
         .create_api_key(&req.name, &prefix, &hash, &req.scope, Some(auth.admin.id))
         .await?;
-    Ok((StatusCode::CREATED, Json(CreateApiKeyResponse { key, raw_token })))
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateApiKeyResponse { key, raw_token }),
+    ))
+}
+
+pub async fn rotate_node_agent_key(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<CreateApiKeyResponse>), ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    let node = state
+        .db
+        .list_nodes()
+        .await?
+        .into_iter()
+        .find(|n| !n.is_local && n.id == id)
+        .ok_or_else(|| ApiError::NotFound("remote node not found".to_owned()))?;
+    let raw_secret = password::generate_token();
+    let raw_token = format!("dv_live_{raw_secret}");
+    let prefix = raw_token.chars().take(14).collect::<String>();
+    let hash = password::sha256_hex(&raw_token);
+    let key = state
+        .db
+        .rotate_edge_api_key(node.id, &prefix, &hash, Some(auth.admin.id))
+        .await?;
+    let details = json!({ "node_name": node.name, "key_prefix": prefix }).to_string();
+    let _ = state
+        .db
+        .insert_audit_log(
+            Some(auth.admin.id),
+            Some(&auth.admin.username),
+            "node.agent_key_rotated",
+            "node",
+            Some(&node.id.to_string()),
+            "internal",
+            &details,
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateApiKeyResponse { key, raw_token }),
+    ))
 }
 
 pub async fn delete_api_key(
@@ -78,17 +127,32 @@ pub async fn list_backups(
     Ok(Json(state.db.list_backup_snapshots().await?))
 }
 
-pub async fn create_backup(
-    State(state): State<AppState>,
-    auth: AuthContext,
-) -> Result<(StatusCode, Json<CreateBackupResponse>), ApiError> {
-    auth.require_role(AdminRole::SuperAdmin)?;
-    let inbounds = state.db.list_inbounds().await?;
-    let outbounds = state.db.list_outbounds().await?;
-    let rules = state.db.list_routing_rules().await?;
-    let users = state.db.list_users().await?;
-    let nodes = state.db.list_nodes().await?;
-    let presets = state.db.list_plan_presets().await?;
+async fn backup_bundle(db: &Database) -> Result<Value, ApiError> {
+    let inbounds = db.list_inbounds().await?;
+    let outbounds = db.list_outbounds().await?;
+    let rules = db.list_routing_rules().await?;
+    let users = db.list_users().await?;
+    let nodes = db.list_nodes().await?;
+    let hosts = db.host_catalog().await?;
+    let presets = db.list_plan_presets().await?;
+    let inbound_groups = db.list_inbound_groups().await?;
+    let core_profiles = db.cores().await?;
+    let access_profiles = db.access_profiles().await?;
+    let client_templates = serde_json::from_str::<Vec<super::templates::Template>>(
+        db.get_setting("client_templates")
+            .await?
+            .as_deref()
+            .unwrap_or("[]"),
+    )
+    .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let local_excluded_inbounds = db.local_excluded_inbounds().await?;
+    let sub_settings = serde_json::from_str::<super::subscriptions::SubSettings>(
+        db.get_setting("sub_settings")
+            .await?
+            .as_deref()
+            .unwrap_or("{}"),
+    )
+    .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     let bundle = json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -98,8 +162,24 @@ pub async fn create_backup(
         "routing_rules": rules,
         "users": users,
         "nodes": nodes,
+        "hosts": hosts,
         "presets": presets,
+        "inbound_groups": inbound_groups,
+        "core_profiles": core_profiles,
+        "access_profiles": access_profiles,
+        "client_templates": client_templates,
+        "local_excluded_inbounds": local_excluded_inbounds,
+        "sub_settings": sub_settings,
     });
+    Ok(bundle)
+}
+
+pub async fn create_backup(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<(StatusCode, Json<CreateBackupResponse>), ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    let bundle = backup_bundle(&state.db).await?;
     let plain = serde_json::to_string(&bundle).map_err(|e| ApiError::Internal(e.to_string()))?;
     let encrypted_payload = state
         .vault
@@ -125,89 +205,98 @@ pub async fn create_backup(
     ))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyExport {
+    #[serde(default)]
+    users: Vec<LegacyAccount>,
+    #[serde(default)]
+    inbounds: Vec<LegacyInbound>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyAccount {
+    username: String,
+    #[serde(alias = "traffic_limit_bytes")]
+    data_limit: i64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyInbound {
+    #[serde(alias = "remark")]
+    tag: String,
+    #[serde(alias = "type")]
+    protocol: String,
+    #[serde(alias = "listen_port")]
+    port: u16,
+}
+
 pub async fn migrate_panel(
     State(state): State<AppState>,
     auth: AuthContext,
     Json(req): Json<PanelMigrateRequest>,
 ) -> Result<Json<PanelMigrateResponse>, ApiError> {
     auth.require_role(AdminRole::SuperAdmin)?;
-    let parsed: Value = serde_json::from_str(&req.payload_json)
-        .map_err(|e| ApiError::BadRequest(format!("invalid JSON export: {e}")))?;
-    let node_id = state.db.ensure_local_node().await?;
-
-    let mut imported_users = 0usize;
-    let mut imported_inbounds = 0usize;
-
-    if let Some(users) = parsed.get("users").and_then(Value::as_array) {
-        for item in users {
-            if let Some(username) = item.get("username").and_then(Value::as_str) {
-                let limit_bytes = item
-                    .get("data_limit")
-                    .or_else(|| item.get("traffic_limit_bytes"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let token = password::generate_token();
-                if state
-                    .db
-                    .create_user(
-                        username,
-                        None,
-                        "active",
-                        limit_bytes,
-                        None,
-                        None,
-                        0,
-                        &token,
-                        "none",
-                        Some(auth.admin.id),
-                    )
-                    .await
-                    .is_ok()
-                {
-                    imported_users += 1;
-                }
-            }
-        }
+    if !matches!(req.source_panel.as_str(), "marzban" | "3x-ui" | "s-ui") {
+        return Err(ApiError::BadRequest(
+            "Unsupported source. PasarGuard requires a separate migration review.".into(),
+        ));
     }
-
-    if let Some(inbounds) = parsed.get("inbounds").and_then(Value::as_array) {
-        for (idx, item) in inbounds.iter().enumerate() {
-            let tag = item
-                .get("tag")
-                .or_else(|| item.get("remark"))
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("{}-in-{idx}", req.source_panel), str::to_owned);
-            let protocol = item
-                .get("protocol")
-                .or_else(|| item.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("vless")
-                .to_owned();
-            let port = item
-                .get("port")
-                .or_else(|| item.get("listen_port"))
-                .and_then(Value::as_u64)
-                .and_then(|p| u16::try_from(p).ok())
-                .unwrap_or(443);
-
-            let upsert = UpsertInboundRequest {
-                remark: tag.clone(),
-                tag,
-                protocol,
-                port,
-                is_enabled: false,
-                ..UpsertInboundRequest::default()
-            };
-            if state.db.create_inbound(node_id, &upsert).await.is_ok() {
-                imported_inbounds += 1;
-            }
-        }
+    let export: LegacyExport = serde_json::from_str(&req.payload_json)
+        .map_err(|_| ApiError::BadRequest("Invalid or unsupported legacy export fields".into()))?;
+    if export.users.is_empty() && export.inbounds.is_empty() {
+        return Err(ApiError::BadRequest("Empty legacy export".into()));
     }
-
-    Ok(Json(PanelMigrateResponse {
-        imported_users,
-        imported_inbounds,
-    }))
+    let mut users = Vec::with_capacity(export.users.len());
+    for (index, user) in export.users.into_iter().enumerate() {
+        if user.username.trim().is_empty() || user.data_limit < 0 {
+            return Err(ApiError::BadRequest(format!(
+                "Invalid user at row {}",
+                index + 1
+            )));
+        }
+        users.push(didvan_db::system::LegacyUser {
+            username: user.username,
+            limit_bytes: user.data_limit,
+            token: password::generate_token(),
+        });
+    }
+    let mut inbounds = Vec::with_capacity(export.inbounds.len());
+    for (index, inbound) in export.inbounds.into_iter().enumerate() {
+        if inbound.tag.trim().is_empty() || inbound.protocol.trim().is_empty() || inbound.port == 0
+        {
+            return Err(ApiError::BadRequest(format!(
+                "Invalid inbound at row {}",
+                index + 1
+            )));
+        }
+        inbounds.push(UpsertInboundRequest {
+            tag: inbound.tag,
+            protocol: inbound.protocol,
+            port: inbound.port,
+            is_enabled: false,
+            allow_all_users: false,
+            ..UpsertInboundRequest::default()
+        });
+    }
+    match state
+        .db
+        .import_legacy(auth.admin.id, &users, &inbounds)
+        .await
+    {
+        Ok(()) => Ok(Json(PanelMigrateResponse {
+            imported_users: users.len(),
+            imported_inbounds: inbounds.len(),
+        })),
+        Err(didvan_db::DbError::Sqlx(sqlx::Error::Database(err))) if err.is_unique_violation() => {
+            Err(ApiError::Conflict(
+                "Duplicate legacy record. No changes were saved.".into(),
+            ))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub async fn system_version(
@@ -219,6 +308,7 @@ pub async fn system_version(
         _ => "not detected".to_owned(),
     };
     Json(SystemVersionResponse {
+        panel_uptime_secs: state.started.elapsed().as_secs(),
         didvan_version: env!("CARGO_PKG_VERSION").to_owned(),
         zurvan_version,
         rust_edition: "2024".to_owned(),
@@ -233,7 +323,11 @@ pub async fn openapi_spec() -> Json<Value> {
         "info": {
             "title": "Didvan Control Plane API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Native Rust management API for Zurvan Core"
+            "description": "Memory-safe Rust management API for zurvan"
+        },
+        "externalDocs": {
+            "description": "Official Didvan & zurvan Documentation",
+            "url": "https://github.com/Zurvan-Core/Didvan/tree/master/docs"
         },
         "paths": {
             "/api/v1/auth/status": { "get": { "summary": "Check initialization and session state" } },
@@ -242,10 +336,14 @@ pub async fn openapi_spec() -> Json<Value> {
             "/api/v1/inbounds": { "get": { "summary": "List inbounds" }, "post": { "summary": "Create inbound" } },
             "/api/v1/outbounds": { "get": { "summary": "List outbounds" }, "post": { "summary": "Create outbound" } },
             "/api/v1/routing-rules": { "get": { "summary": "List routing rules" }, "post": { "summary": "Create routing rule" } },
-            "/api/v1/config/synthesize": { "get": { "summary": "Synthesize canonical Zurvan TOML" } },
-            "/api/v1/zurvan/reload": { "post": { "summary": "Validate and arc-swap hot reload Zurvan Core" } },
+            "/api/v1/config/synthesize": { "get": { "summary": "Synthesize canonical zurvan TOML" } },
+            "/api/v1/zurvan/reload": { "post": { "summary": "Validate and arc-swap hot reload zurvan" } },
             "/api/v1/users": { "get": { "summary": "List users" }, "post": { "summary": "Provision user" } },
+            "/api/v1/nodes/{id}": { "put": { "summary": "Edit a remote node" }, "delete": { "summary": "Remove a remote node" } },
+            "/api/v1/hosts": { "get": { "summary": "List ordered host profiles" }, "put": { "summary": "Save versioned host profiles" } },
+            "/api/v1/hosts/{node}/{inbound}": { "put": { "summary": "Replace subscription hosts using previous and hosts arrays" } },
             "/api/v1/nodes": { "get": { "summary": "List fleet nodes" }, "post": { "summary": "Register edge node" } },
+            "/api/v1/system/legacy-subscriptions": { "get": { "summary": "Legacy subscription usage for super admins" } },
             "/api/v1/system/settings": { "get": { "summary": "Get panel network & HTTPS settings" }, "put": { "summary": "Update panel settings" } },
             "/api/v1/system/tls/issue": { "post": { "summary": "Issue or renew panel TLS/ACME certificate" } },
             "/api/v1/system/restart": { "post": { "summary": "Trigger graceful panel restart" } },
@@ -400,10 +498,7 @@ async fn sync_env_file_if_present(settings: &PanelSettingsView) {
             lines.push(format!("DIDVAN_PANEL_PATH={}", settings.panel_path));
             wrote_path = true;
         } else if line.starts_with("DIDVAN_SECURE_COOKIES=") {
-            lines.push(format!(
-                "DIDVAN_SECURE_COOKIES={}",
-                settings.secure_cookies
-            ));
+            lines.push(format!("DIDVAN_SECURE_COOKIES={}", settings.secure_cookies));
             wrote_secure = true;
         } else {
             lines.push(line.to_owned());
@@ -419,10 +514,7 @@ async fn sync_env_file_if_present(settings: &PanelSettingsView) {
         lines.push(format!("DIDVAN_PANEL_PATH={}", settings.panel_path));
     }
     if !wrote_secure {
-        lines.push(format!(
-            "DIDVAN_SECURE_COOKIES={}",
-            settings.secure_cookies
-        ));
+        lines.push(format!("DIDVAN_SECURE_COOKIES={}", settings.secure_cookies));
     }
     let _ = tokio::fs::write(&env_path, format!("{}\n", lines.join("\n"))).await;
 }
@@ -472,13 +564,12 @@ pub async fn issue_tls_cert(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ApiError::BadRequest("ACME email address is required".to_owned())
-                })?;
+                .ok_or_else(|| ApiError::BadRequest("ACME email address is required".to_owned()))?;
             let probe_token = password::generate_token();
-            state
-                .acme_challenges
-                .insert(probe_token.clone(), format!("{probe_token}.didvan-acme-ready"));
+            state.acme_challenges.insert(
+                probe_token.clone(),
+                format!("{probe_token}.didvan-acme-ready"),
+            );
 
             let certbot_ok = try_run_certbot(domain, email, &cert_path, &key_path).await;
             if certbot_ok {
@@ -515,7 +606,9 @@ pub async fn issue_tls_cert(
             let key_data = tokio::fs::read_to_string(&key_path)
                 .await
                 .map_err(|e| ApiError::BadRequest(format!("cannot read {key_path_str}: {e}")))?;
-            if !cert_data.contains("BEGIN CERTIFICATE") || !key_data.contains("PRIVATE KEY") {
+            let has_certificate = cert_data.contains("BEGIN CERTIFICATE");
+            let has_private_key = key_data.contains("PRIVATE KEY");
+            if !has_certificate || !has_private_key {
                 return Err(ApiError::BadRequest(
                     "custom certificate or private key is not valid PEM".to_owned(),
                 ));
@@ -526,7 +619,9 @@ pub async fn issue_tls_cert(
             )
         }
         other => {
-            return Err(ApiError::BadRequest(format!("unsupported TLS mode: {other}")));
+            return Err(ApiError::BadRequest(format!(
+                "unsupported TLS mode: {other}"
+            )));
         }
     };
 
@@ -645,7 +740,11 @@ pub async fn restart_panel(
             state.secure_cookies,
         )
         .await?;
-    let scheme = if settings.https_enabled { "https" } else { "http" };
+    let scheme = if settings.https_enabled {
+        "https"
+    } else {
+        "http"
+    };
     let host = if settings.tls_domain.is_empty() {
         if settings.listen_host == "0.0.0.0" {
             "127.0.0.1".to_owned()
@@ -655,7 +754,10 @@ pub async fn restart_panel(
     } else {
         settings.tls_domain.clone()
     };
-    let target_url = format!("{scheme}://{host}:{}{}", settings.listen_port, settings.panel_path);
+    let target_url = format!(
+        "{scheme}://{host}:{}{}",
+        settings.listen_port, settings.panel_path
+    );
 
     let _ = state
         .db
@@ -683,8 +785,9 @@ pub async fn restart_panel(
         Json(PanelRestartResponse {
             scheduled: true,
             target_url,
-            message: "Graceful restart scheduled; systemd will bring Didvan back online momentarily."
-                .to_owned(),
+            message:
+                "Graceful restart scheduled; systemd will bring Didvan back online momentarily."
+                    .to_owned(),
         }),
     ))
 }
@@ -738,6 +841,11 @@ pub async fn restore_backup(
     Json(req): Json<RestoreBackupRequest>,
 ) -> Result<Json<RestoreBackupResponse>, ApiError> {
     auth.require_role(AdminRole::SuperAdmin)?;
+    if crate::sync::managed() {
+        return Err(ApiError::Conflict(
+            "partial configuration imports cannot restore managed access, usage or revocations. Restore a consistent database and ledgers offline".into(),
+        ));
+    }
     let plain = state
         .vault
         .decrypt(req.encrypted_payload.trim())
@@ -750,6 +858,8 @@ pub async fn restore_backup(
         .map_err(|e| ApiError::BadRequest(format!("invalid backup bundle JSON: {e}")))?;
 
     let node_id = state.db.ensure_local_node().await?;
+    let guard = state.config_lock.lock().await;
+    let mut remap = std::collections::HashMap::new();
     let mut restored_inbounds = 0usize;
     let mut restored_outbounds = 0usize;
     let mut restored_rules = 0usize;
@@ -762,49 +872,15 @@ pub async fn restore_backup(
             let Some(tag) = item.get("tag").and_then(Value::as_str) else {
                 continue;
             };
-            let upsert = UpsertInboundRequest {
-                tag: tag.to_owned(),
-                protocol: item
-                    .get("protocol")
-                    .and_then(Value::as_str)
-                    .unwrap_or("vless")
-                    .to_owned(),
-                listen: item
-                    .get("listen")
-                    .and_then(Value::as_str)
-                    .unwrap_or("0.0.0.0")
-                    .to_owned(),
-                port: item
-                    .get("port")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u16::try_from(p).ok())
-                    .unwrap_or(443),
-                settings_json: item
-                    .get("settings_json")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}")
-                    .to_owned(),
-                tls_json: item
-                    .get("tls_json")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}")
-                    .to_owned(),
-                transport_json: item
-                    .get("transport_json")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}")
-                    .to_owned(),
-                sniff_enabled: item
-                    .get("sniff_enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                is_enabled: item
-                    .get("is_enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                ..UpsertInboundRequest::default()
-            };
-            if state.db.create_inbound(node_id, &upsert).await.is_ok() {
+            let mut merged = serde_json::to_value(UpsertInboundRequest::default())
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            if let (Some(base), Some(fields)) = (merged.as_object_mut(), item.as_object()) {
+                base.extend(fields.clone());
+            }
+            let upsert: UpsertInboundRequest = serde_json::from_value(merged)
+                .map_err(|e| ApiError::BadRequest(format!("Invalid inbound {tag}: {e}")))?;
+            if let Ok(saved) = state.db.create_inbound(node_id, &upsert).await {
+                remap.insert(item["id"].as_str().unwrap_or_default().to_owned(), saved.id);
                 restored_inbounds += 1;
             }
         }
@@ -831,6 +907,10 @@ pub async fn restore_backup(
                     .get("is_default")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                node_ids: item
+                    .get("node_ids")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
             };
             if state.db.create_outbound(node_id, &upsert).await.is_ok() {
                 restored_outbounds += 1;
@@ -865,6 +945,10 @@ pub async fn restore_backup(
                     .get("is_enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
+                node_ids: item
+                    .get("node_ids")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
             };
             if state.db.create_routing_rule(node_id, &upsert).await.is_ok() {
                 restored_rules += 1;
@@ -899,14 +983,20 @@ pub async fn restore_backup(
                 .get("sub_token")
                 .and_then(Value::as_str)
                 .map_or_else(password::generate_token, str::to_owned);
-            if state
+            let note = item.get("note").and_then(Value::as_str).unwrap_or("");
+            let expire_at = item
+                .get("expire_at")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            if let Ok(created) = state
                 .db
                 .create_user(
                     username,
                     email,
                     status,
                     limit_bytes,
-                    None,
+                    expire_at,
                     None,
                     ip_limit,
                     &sub_token,
@@ -914,8 +1004,10 @@ pub async fn restore_backup(
                     Some(auth.admin.id),
                 )
                 .await
-                .is_ok()
             {
+                if !note.is_empty() {
+                    let _ = state.db.set_user_note(created.id, note).await;
+                }
                 restored_users += 1;
             }
         }
@@ -923,7 +1015,12 @@ pub async fn restore_backup(
 
     if let Some(items) = parsed.get("nodes").and_then(Value::as_array) {
         for item in items {
-            if item.get("is_local").and_then(Value::as_bool).unwrap_or(false) {
+            if item
+                .get("is_local")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                remap.insert(item["id"].as_str().unwrap_or_default().to_owned(), node_id);
                 continue;
             }
             let Some(name) = item.get("name").and_then(Value::as_str) else {
@@ -936,6 +1033,21 @@ pub async fn restore_backup(
                 .get("tags_json")
                 .and_then(Value::as_str)
                 .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let allowed_ips: Vec<String> = item
+                .get("allowed_ips")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .or_else(|| {
+                    item.get("allowed_ips_json")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str(s).ok())
+                })
                 .unwrap_or_default();
             let req_node = CreateNodeRequest {
                 name: name.to_owned(),
@@ -952,13 +1064,142 @@ pub async fn restore_backup(
                 lat: item.get("lat").and_then(Value::as_f64),
                 lon: item.get("lon").and_then(Value::as_f64),
                 tags,
+                allowed_ips,
             };
-            if state.db.create_node(&req_node).await.is_ok() {
+            if let Ok(saved) = state.db.create_node(&req_node).await {
+                remap.insert(item["id"].as_str().unwrap_or_default().to_owned(), saved.id);
                 restored_nodes += 1;
             }
         }
     }
 
+    if let Some(raw) = parsed.get("hosts") {
+        let saved: didvan_db::hosts::Catalog =
+            serde_json::from_value(raw.clone()).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let mut current = state.db.host_catalog().await?;
+        for mut host in saved.hosts {
+            if current.hosts.iter().any(|h| h.id == host.id) {
+                continue;
+            }
+            host.inbound_id = host
+                .inbound_id
+                .and_then(|id| remap.get(&id.to_string()).copied());
+            if let Some(old) = host.legacy_node_id {
+                host.legacy_node_id = Some(
+                    remap
+                        .get(&old.to_string())
+                        .copied()
+                        .unwrap_or_else(Uuid::nil),
+                );
+            }
+            if let Some(old) = host.profile.node_id {
+                host.profile.node_id = Some(
+                    remap
+                        .get(&old.to_string())
+                        .copied()
+                        .unwrap_or_else(Uuid::nil),
+                );
+            }
+            current.hosts.push(host);
+        }
+        if !state.db.save_catalog(&current).await? {
+            return Err(ApiError::Conflict("Host catalog changed".into()));
+        }
+    }
+    if let Some(items) = parsed.get("inbound_groups").and_then(Value::as_array) {
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let is_disabled = item
+                .get("is_disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let inbound_ids: Vec<Uuid> = item
+                .get("inbound_ids")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter_map(|old_id| remap.get(old_id).copied())
+                .collect();
+            let req_group = didvan_shared::UpsertInboundGroupRequest {
+                name: name.to_owned(),
+                description,
+                inbound_ids,
+                user_ids: Some(Vec::new()),
+                is_disabled: Some(is_disabled),
+            };
+            let _ = state.db.create_inbound_group(&req_group).await;
+        }
+    }
+    if let Some(items) = parsed.get("core_profiles").and_then(Value::as_array) {
+        for item in items {
+            let Ok(mut core) =
+                serde_json::from_value::<didvan_db::cores::CoreProfile>(item.clone())
+            else {
+                continue;
+            };
+            core.revision = 0;
+            core.inbound_ids = core
+                .inbound_ids
+                .into_iter()
+                .filter_map(|id| remap.get(&id.to_string()).copied())
+                .collect();
+            core.node_ids = core
+                .node_ids
+                .into_iter()
+                .filter_map(|id| remap.get(&id.to_string()).copied())
+                .collect();
+            if !core.inbound_ids.is_empty() {
+                let _ = state.db.save_core(&core).await;
+            }
+        }
+    }
+    if let Some(items) = parsed.get("access_profiles").and_then(Value::as_array) {
+        for item in items {
+            let Ok(mut profile) =
+                serde_json::from_value::<didvan_db::management::AccessProfile>(item.clone())
+            else {
+                continue;
+            };
+            profile.admins.clear();
+            let _ = state.db.save_access(&profile).await;
+        }
+    }
+    if let Some(raw_tpl) = parsed.get("client_templates")
+        && let Ok(tpls) = serde_json::from_value::<Vec<super::templates::Template>>(raw_tpl.clone())
+        && !tpls.is_empty()
+        && let Ok(encoded) = serde_json::to_string(&tpls)
+    {
+        let _ = state.db.set_setting("client_templates", &encoded).await;
+    }
+    if let Some(items) = parsed
+        .get("local_excluded_inbounds")
+        .and_then(Value::as_array)
+    {
+        let remapped: Vec<Uuid> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|old_id| remap.get(old_id).copied())
+            .collect();
+        if !remapped.is_empty() {
+            let _ = state.db.set_local_excluded_inbounds(&remapped).await;
+        }
+    }
+    if let Some(raw_sub) = parsed.get("sub_settings")
+        && let Ok(sub_cfg) =
+            serde_json::from_value::<super::subscriptions::SubSettings>(raw_sub.clone())
+        && let Ok(encoded) = serde_json::to_string(&sub_cfg)
+    {
+        let _ = state.db.set_setting("sub_settings", &encoded).await;
+    }
+    drop(guard);
     if let Some(items) = parsed.get("presets").and_then(Value::as_array) {
         for item in items {
             let Some(name) = item.get("name").and_then(Value::as_str) else {
@@ -1029,13 +1270,22 @@ pub fn spawn_backup_scheduler(db: Database, vault: Arc<SecretVault>, events: Eve
                 continue;
             }
 
-            if let Err(err) = run_scheduled_backup(&db, &vault, &sched).await {
-                warn!(error = %err, "scheduled backup failed");
-                let _ = db
-                    .record_backup_schedule_run(&format!("error: {err}"))
-                    .await;
-            } else {
-                let _ = db.record_backup_schedule_run("ok").await;
+            let status = match run_scheduled_backup(&db, &vault, &sched).await {
+                Ok(()) => "ok".to_owned(),
+                Err(err) => {
+                    warn!(error = %err, "scheduled backup failed");
+                    events.publish_alert(AlertSeverity::Critical, "Scheduled Backup Failed", &err);
+                    format!("error: {err}")
+                }
+            };
+            if let Err(err) = db.record_backup_schedule_run(&status).await {
+                warn!(error = %err, "failed to record backup status");
+                events.publish_alert(
+                    AlertSeverity::Critical,
+                    "Backup Status Unavailable",
+                    "Could not persist the last backup result",
+                );
+            } else if status == "ok" {
                 events.publish_alert(
                     AlertSeverity::Info,
                     "Scheduled Backup Completed",
@@ -1051,23 +1301,7 @@ async fn run_scheduled_backup(
     vault: &SecretVault,
     sched: &BackupScheduleView,
 ) -> Result<(), String> {
-    let inbounds = db.list_inbounds().await.map_err(|e| e.to_string())?;
-    let outbounds = db.list_outbounds().await.map_err(|e| e.to_string())?;
-    let rules = db.list_routing_rules().await.map_err(|e| e.to_string())?;
-    let users = db.list_users().await.map_err(|e| e.to_string())?;
-    let nodes = db.list_nodes().await.map_err(|e| e.to_string())?;
-    let presets = db.list_plan_presets().await.map_err(|e| e.to_string())?;
-
-    let bundle = json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "exported_at": Utc::now().to_rfc3339(),
-        "inbounds": inbounds,
-        "outbounds": outbounds,
-        "routing_rules": rules,
-        "users": users,
-        "nodes": nodes,
-        "presets": presets,
-    });
+    let bundle = backup_bundle(db).await.map_err(|e| e.to_string())?;
     let plain = serde_json::to_string(&bundle).map_err(|e| e.to_string())?;
     let encrypted = vault.encrypt(&plain).map_err(|e| e.to_string())?;
     let sha256 = password::sha256_hex(&encrypted);
@@ -1090,28 +1324,7 @@ async fn run_scheduled_backup(
         .await
         .map_err(|e| e.to_string())?;
 
-    let endpoint = sched.s3_endpoint.trim();
-    let bucket = sched.s3_bucket.trim();
-    if (endpoint.starts_with("https://") || endpoint.starts_with("http://")) && !bucket.is_empty() {
-        let upload_url = format!(
-            "{}/{}/{}",
-            endpoint.trim_end_matches('/'),
-            bucket.trim_matches('/'),
-            filename
-        );
-        if let Ok(client) = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-        {
-            let _ = client
-                .put(&upload_url)
-                .header("content-type", "application/json")
-                .header("x-didvan-sha256", &sha256)
-                .body(encrypted.clone())
-                .send()
-                .await;
-        }
-    }
+    let offsite = verify_offsite_backup(sched, &filename, encrypted, &sha256).await;
 
     let keep = usize::try_from(sched.retention_count.max(1)).unwrap_or(14);
     if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
@@ -1128,6 +1341,62 @@ async fn run_scheduled_backup(
         }
     }
 
+    offsite
+}
+
+async fn verify_offsite_backup(
+    sched: &BackupScheduleView,
+    filename: &str,
+    encrypted: String,
+    sha256: &str,
+) -> Result<(), String> {
+    let endpoint = sched.s3_endpoint.trim();
+    let bucket = sched.s3_bucket.trim().trim_matches('/');
+    if endpoint.is_empty() && sched.s3_bucket.trim().is_empty() {
+        return Ok(());
+    }
+    if bucket.is_empty() || !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+        return Err("offsite destination is incomplete".into());
+    }
+    let url = format!("{}/{bucket}/{filename}", endpoint.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "offsite client initialization failed")?;
+    let payload = axum::body::Bytes::from(encrypted);
+    let response = client
+        .put(&url)
+        .header("content-type", "application/json")
+        .header("x-didvan-sha256", sha256)
+        .body(payload.clone())
+        .send()
+        .await
+        .map_err(|_| "offsite upload failed")?;
+    if !response.status().is_success() {
+        return Err(format!("offsite upload returned {}", response.status()));
+    }
+    let mut remote = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|_| "offsite readback failed")?;
+    if remote.status() != StatusCode::OK {
+        return Err(format!("offsite readback returned {}", remote.status()));
+    }
+    let mut remaining = payload.as_ref();
+    while let Some(chunk) = remote
+        .chunk()
+        .await
+        .map_err(|_| "offsite readback failed")?
+    {
+        remaining = remaining
+            .strip_prefix(chunk.as_ref())
+            .ok_or("offsite content mismatch")?;
+    }
+    if !remaining.is_empty() {
+        return Err("offsite content truncated".into());
+    }
     Ok(())
 }
 
@@ -1188,6 +1457,34 @@ pub fn spawn_tls_renewal_task(events: crate::telemetry::EventBus) {
     });
 }
 
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scheduled_and_manual_bundle_preserves_client_settings() -> Result<(), ApiError> {
+        let db = Database::connect("sqlite::memory:").await?;
+        let templates = json!([{"id":Uuid::new_v4(),"name":"primary","format":"raw",
+            "label":"test","interval":6,"shuffle":false,"port":10808}]);
+        db.set_setting("client_templates", &templates.to_string())
+            .await?;
+        db.set_setting("sub_settings", r#"{"profile_title":"example"}"#)
+            .await?;
+        let bundle = backup_bundle(&db).await?;
+        assert_eq!(bundle["client_templates"], templates);
+        assert_eq!(bundle["sub_settings"]["profile_title"], "example");
+        for key in [
+            "inbound_groups",
+            "local_excluded_inbounds",
+            "core_profiles",
+            "access_profiles",
+        ] {
+            assert!(bundle[key].is_array());
+        }
+        assert!(bundle["hosts"]["hosts"].is_array());
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GithubStarsResponse {
@@ -1234,7 +1531,6 @@ pub async fn github_stars() -> Json<GithubStarsResponse> {
     Json(GithubStarsResponse { repo, url, stars })
 }
 
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ZurvanReleaseItem {
     pub tag: String,
@@ -1265,26 +1561,11 @@ pub struct ZurvanReleasesQuery {
     pub refresh: Option<bool>,
 }
 
-#[derive(Debug, serde::Deserialize)]
-pub struct SwitchZurvanVersionRequest {
-    pub tag: String,
-    pub download_url: Option<String>,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct SwitchZurvanVersionResponse {
-    pub success: bool,
-    pub previous_version: String,
-    pub new_version: String,
-    pub message: String,
-}
-
 static ZURVAN_RELEASES_CACHE: std::sync::OnceLock<
     tokio::sync::Mutex<Option<(std::time::Instant, String, Vec<ZurvanReleaseItem>)>>,
 > = std::sync::OnceLock::new();
 
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    // Extract first X.Y.Z occurrence from strings like "v0.1.1" or "Zurvan v0.1.0 Build 1"
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1343,19 +1624,37 @@ async fn fetch_zurvan_releases_from_github(arch: &str) -> Option<Vec<ZurvanRelea
     };
     let mut fetched = Vec::new();
     for rel in arr {
-        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let tag = rel
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
         if tag.is_empty() || rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
             continue;
         }
-        let name = rel.get("name").and_then(|v| v.as_str()).unwrap_or(&tag).to_owned();
-        let published_at = rel.get("published_at").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-        let prerelease = rel.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false);
+        let name = rel
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&tag)
+            .to_owned();
+        let published_at = rel
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let prerelease = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut best_asset = (String::new(), String::new());
         if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
             for a in assets {
                 let aname = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let alow = aname.to_ascii_lowercase();
-                let aurl = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+                let aurl = a
+                    .get("browser_download_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 if alow.contains("linux")
                     && !alow.contains("android")
                     && arch_keys.iter().any(|k| alow.contains(k))
@@ -1382,7 +1681,7 @@ async fn fetch_zurvan_releases_from_github(arch: &str) -> Option<Vec<ZurvanRelea
 pub async fn zurvan_releases(
     State(state): State<AppState>,
     _auth: AuthContext,
-    Query(query): Query<ZurvanReleasesQuery>,
+    axum::extract::Query(query): axum::extract::Query<ZurvanReleasesQuery>,
 ) -> Json<ZurvanReleasesResponse> {
     let core_version = match state.zurvan.cli.run_args(&["--version"]).await {
         Ok(out) if out.success && !out.stdout.trim().is_empty() => out.stdout.trim().to_owned(),
@@ -1425,14 +1724,17 @@ pub async fn zurvan_releases(
         .find(|r| !r.prerelease && !r.download_url.is_empty())
         .or_else(|| releases.iter().find(|r| !r.download_url.is_empty()));
     let latest_tag = latest_rel.map(|r| r.tag.clone());
-    let update_available = match (parse_semver_tuple(&core_version), latest_tag.as_deref().and_then(parse_semver_tuple)) {
+    let update_available = match (
+        parse_semver_tuple(&core_version),
+        latest_tag.as_deref().and_then(parse_semver_tuple),
+    ) {
         (Some(cur), Some(lat)) => lat > cur,
         _ => false,
     };
 
     Json(ZurvanReleasesResponse {
         panel_version: env!("CARGO_PKG_VERSION").to_owned(),
-        panel_uptime_secs: state.started_at.elapsed().as_secs(),
+        panel_uptime_secs: state.started.elapsed().as_secs(),
         core_version,
         repo_url: "https://github.com/Zurvan-Core/Zurvan".to_owned(),
         latest_tag,
@@ -1443,255 +1745,4 @@ pub async fn zurvan_releases(
         has_local_backup,
         releases,
     })
-}
-
-pub async fn zurvan_switch(
-    State(state): State<AppState>,
-    auth: AuthContext,
-    Json(req): Json<SwitchZurvanVersionRequest>,
-) -> Result<Json<SwitchZurvanVersionResponse>, ApiError> {
-    auth.require_role(AdminRole::Admin)?;
-    let bin_path = state.zurvan.cli.binary_path().to_owned();
-    let backup_path = format!("{bin_path}.bak-prev");
-    let previous_version = match state.zurvan.cli.run_args(&["--version"]).await {
-        Ok(out) if out.success && !out.stdout.trim().is_empty() => out.stdout.trim().to_owned(),
-        _ => "unknown".to_owned(),
-    };
-
-    let tmp_bin = std::env::temp_dir().join(format!("zurvan-switch-{}", uuid::Uuid::new_v4()));
-
-    if req.tag == "local-backup" {
-        if !std::path::Path::new(&backup_path).is_file() {
-            return Err(ApiError::BadRequest("No local backup binary found".to_owned()));
-        }
-        tokio::fs::copy(&backup_path, &tmp_bin)
-            .await
-            .map_err(|e| ApiError::Internal(format!("Failed to stage backup: {e}")))?;
-    } else {
-        let mut resolved_url = req
-            .download_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .map(ToOwned::to_owned);
-        if resolved_url.is_none() {
-            let arch = std::env::consts::ARCH;
-            let cache = ZURVAN_RELEASES_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
-            {
-                let guard = cache.lock().await;
-                if let Some((_, _, ref list)) = *guard {
-                    if let Some(item) = list.iter().find(|r| r.tag == req.tag && !r.download_url.is_empty()) {
-                        resolved_url = Some(item.download_url.clone());
-                    }
-                }
-            }
-            if resolved_url.is_none() {
-                if let Some(list) = fetch_zurvan_releases_from_github(arch).await {
-                    let now_iso = Utc::now().to_rfc3339();
-                    if let Some(item) = list.iter().find(|r| r.tag == req.tag && !r.download_url.is_empty()) {
-                        resolved_url = Some(item.download_url.clone());
-                    }
-                    let mut guard = cache.lock().await;
-                    *guard = Some((std::time::Instant::now(), now_iso, list));
-                }
-            }
-        }
-        let url = resolved_url
-            .ok_or_else(|| ApiError::BadRequest("No compatible Linux release asset found on GitHub for this tag".to_owned()))?;
-        if !url.starts_with("https://github.com/Zurvan-Core/Zurvan/releases/download/") {
-            return Err(ApiError::BadRequest("Download URL must be an official Zurvan-Core/Zurvan GitHub release".to_owned()));
-        }
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(90))
-            .user_agent("Didvan-Panel")
-            .build()
-            .map_err(|e| ApiError::Internal(format!("HTTP client error: {e}")))?;
-        let bytes = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| ApiError::Internal(format!("Download failed: {e}")))?
-            .error_for_status()
-            .map_err(|e| ApiError::Internal(format!("Release download HTTP error: {e}")))?
-            .bytes()
-            .await
-            .map_err(|e| ApiError::Internal(format!("Failed to read release body: {e}")))?;
-
-        let lower = url.to_ascii_lowercase();
-        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-            let tmp_tar = std::env::temp_dir().join(format!("zurvan-dl-{}.tar.gz", uuid::Uuid::new_v4()));
-            let tmp_dir = std::env::temp_dir().join(format!("zurvan-ext-{}", uuid::Uuid::new_v4()));
-            let _ = tokio::fs::create_dir_all(&tmp_dir).await;
-            tokio::fs::write(&tmp_tar, &bytes)
-                .await
-                .map_err(|e| ApiError::Internal(format!("Failed to write archive: {e}")))?;
-            let status = tokio::process::Command::new("tar")
-                .args(["-xzf", &tmp_tar.to_string_lossy(), "-C", &tmp_dir.to_string_lossy()])
-                .status()
-                .await
-                .map_err(|e| ApiError::Internal(format!("Failed to extract tar.gz: {e}")))?;
-            let _ = tokio::fs::remove_file(&tmp_tar).await;
-            if !status.success() {
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-                return Err(ApiError::Internal("tar extraction failed".to_owned()));
-            }
-            // Prefer exact `zurvan` binary name inside extracted archive
-            let exact_out = tokio::process::Command::new("find")
-                .args([tmp_dir.to_string_lossy().as_ref(), "-type", "f", "-name", "zurvan"])
-                .output()
-                .await
-                .map_err(|e| ApiError::Internal(format!("Failed to locate extracted binary: {e}")))?;
-            let mut found = String::from_utf8_lossy(&exact_out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            if found.is_empty() {
-                let find_out = tokio::process::Command::new("find")
-                    .args([tmp_dir.to_string_lossy().as_ref(), "-type", "f", "-name", "zurvan*"])
-                    .output()
-                    .await
-                    .map_err(|e| ApiError::Internal(format!("Failed to locate extracted binary: {e}")))?;
-                found = String::from_utf8_lossy(&find_out.stdout)
-                    .lines()
-                    .find(|l| !l.ends_with(".service") && !l.ends_with(".toml") && !l.ends_with(".txt"))
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
-            }
-            if found.is_empty() {
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-                return Err(ApiError::Internal("No zurvan binary found inside archive".to_owned()));
-            }
-            tokio::fs::copy(&found, &tmp_bin)
-                .await
-                .map_err(|e| ApiError::Internal(format!("Failed to stage binary: {e}")))?;
-            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-        } else {
-            tokio::fs::write(&tmp_bin, &bytes)
-                .await
-                .map_err(|e| ApiError::Internal(format!("Failed to write binary: {e}")))?;
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755)).await;
-    }
-
-    // Verify downloaded binary executes cleanly
-    let ver_out = tokio::process::Command::new(&tmp_bin)
-        .arg("--version")
-        .output()
-        .await
-        .map_err(|e| ApiError::Internal(format!("Downloaded binary failed verification: {e}")))?;
-    if !ver_out.status.success() {
-        let _ = tokio::fs::remove_file(&tmp_bin).await;
-        return Err(ApiError::Internal("Downloaded binary returned non-zero on --version".to_owned()));
-    }
-    let new_version = String::from_utf8_lossy(&ver_out.stdout).trim().to_owned();
-
-    // Backup current binary and swap atomically
-    let _ = tokio::fs::copy(&bin_path, &backup_path).await;
-    let staged_next = format!("{bin_path}.next");
-    if let Err(e) = tokio::fs::copy(&tmp_bin, &staged_next).await {
-        let _ = tokio::fs::remove_file(&tmp_bin).await;
-        return Err(ApiError::Internal(format!(
-            "Cannot write to {bin_path} ({e}). Ensure systemd ReadWritePaths includes the zurvan binary directory."
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&staged_next, std::fs::Permissions::from_mode(0o755)).await;
-    }
-    let _ = tokio::fs::remove_file(&tmp_bin).await;
-    tokio::fs::rename(&staged_next, &bin_path)
-        .await
-        .map_err(|e| ApiError::Internal(format!("Atomic swap failed: {e}")))?;
-
-    // Restart Zurvan Core; if restart fails, roll back automatically
-    if let Err(e) = state.zurvan.supervisor.restart().await {
-        if std::path::Path::new(&backup_path).is_file() {
-            let _ = tokio::fs::copy(&backup_path, &staged_next).await;
-            let _ = tokio::fs::rename(&staged_next, &bin_path).await;
-            let _ = state.zurvan.supervisor.restart().await;
-        }
-        return Err(ApiError::Internal(format!("Core restart failed after swap, rolled back to previous version: {e}")));
-    }
-
-    Ok(Json(SwitchZurvanVersionResponse {
-        success: true,
-        previous_version,
-        new_version: new_version.clone(),
-        message: format!("Switched Zurvan Core to {new_version} and restarted core"),
-    }))
-}
-
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct IpLimitPolicy {
-    pub enabled: bool,
-    pub default_ip_limit: i32,
-    pub min_active_traffic_mb: u64,
-    pub detection_window_secs: u64,
-    pub action: String, // "temp_ban" | "sub_notice" | "both"
-    pub ban_minutes: u64,
-    pub cooldown_minutes: u64,
-    pub sub_notice_text: String,
-}
-
-impl Default for IpLimitPolicy {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            default_ip_limit: 0,
-            min_active_traffic_mb: 100,
-            detection_window_secs: 180,
-            action: "both".to_owned(),
-            ban_minutes: 5,
-            cooldown_minutes: 10,
-            sub_notice_text: "⚠️ محدودیت تعداد کاربر (IP Limit) — تا {minutes} دقیقه دیگر به‌صورت خودکار آزاد می‌شود".to_owned(),
-        }
-    }
-}
-
-pub async fn get_ip_limit_policy(
-    State(state): State<AppState>,
-    _auth: AuthContext,
-) -> Result<Json<IpLimitPolicy>, ApiError> {
-    let policy = match state.db.get_setting_raw("ip_limit_policy").await? {
-        Some(raw) => serde_json::from_str::<IpLimitPolicy>(&raw).unwrap_or_default(),
-        None => IpLimitPolicy::default(),
-    };
-    Ok(Json(policy))
-}
-
-pub async fn update_ip_limit_policy(
-    State(state): State<AppState>,
-    auth: AuthContext,
-    Json(mut req): Json<IpLimitPolicy>,
-) -> Result<Json<IpLimitPolicy>, ApiError> {
-    auth.require_role(AdminRole::Admin)?;
-    if req.default_ip_limit < 0 {
-        req.default_ip_limit = 0;
-    }
-    if req.min_active_traffic_mb == 0 {
-        req.min_active_traffic_mb = 10;
-    }
-    if req.detection_window_secs < 30 {
-        req.detection_window_secs = 30;
-    }
-    if req.ban_minutes == 0 {
-        req.ban_minutes = 1;
-    }
-    if !matches!(req.action.as_str(), "temp_ban" | "sub_notice" | "both") {
-        req.action = "both".to_owned();
-    }
-    let json_str = serde_json::to_string(&req)
-        .map_err(|e| ApiError::Internal(format!("Failed to serialize policy: {e}")))?;
-    state.db.set_setting_raw("ip_limit_policy", &json_str).await?;
-    Ok(Json(req))
 }

@@ -1,12 +1,92 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
 use didvan_db::{Database, SecretVault};
 use didvan_shared::{AlertSeverity, WsServerEvent};
 use didvan_zurvan::ZurvanBridge;
 use serde_json::Value;
 
 use crate::telemetry::EventBus;
+
+fn alert_cooldowns() -> &'static DashMap<String, Instant> {
+    static MAP: OnceLock<DashMap<String, Instant>> = OnceLock::new();
+    MAP.get_or_init(DashMap::new)
+}
+
+fn dispatch_dedup() -> &'static DashMap<String, Instant> {
+    static MAP: OnceLock<DashMap<String, Instant>> = OnceLock::new();
+    MAP.get_or_init(DashMap::new)
+}
+
+pub fn publish_alert_with_cooldown(
+    events: &EventBus,
+    cooldown_key: &str,
+    cooldown: Duration,
+    severity: AlertSeverity,
+    title: impl Into<String>,
+    message: impl Into<String>,
+) -> bool {
+    let now = Instant::now();
+    let map = alert_cooldowns();
+    if let Some(last) = map.get(cooldown_key)
+        && now.duration_since(*last) < cooldown
+    {
+        return false;
+    }
+    map.insert(cooldown_key.to_owned(), now);
+    events.publish_alert(severity, title, message);
+    true
+}
+
+pub fn clear_alert_cooldown(cooldown_key: &str) {
+    alert_cooldowns().remove(cooldown_key);
+}
+
+fn canonical_event_slug(title: &str) -> Option<&'static str> {
+    match title {
+        "Node Offline" => Some("node_offline"),
+        "Node Quota Warning" => Some("node_quota"),
+        "User Expired" => Some("user_expired"),
+        "User Quota Exhausted" => Some("user_limited"),
+        "Repeated Failed Admin Logins" => Some("admin_login_failed"),
+        _ => None,
+    }
+}
+
+pub async fn check_node_quota_alerts(db: &Database, events: &EventBus) {
+    let Ok(controls) = db.controls().await else {
+        return;
+    };
+    let Ok(nodes) = db.list_nodes().await else {
+        return;
+    };
+    let names: HashMap<uuid::Uuid, String> = nodes.into_iter().map(|n| (n.id, n.name)).collect();
+    for ctrl in controls {
+        let key = format!("node_quota:{}", ctrl.id);
+        if ctrl.cap <= 0 {
+            clear_alert_cooldown(&key);
+            continue;
+        }
+        let used = u128::try_from(ctrl.used.max(0)).unwrap_or(0);
+        let cap = u128::try_from(ctrl.cap).unwrap_or(1);
+        if used.saturating_mul(100) >= cap.saturating_mul(90) {
+            let pct = used.saturating_mul(100) / cap;
+            let node_name = names.get(&ctrl.id).map_or("unknown", String::as_str);
+            publish_alert_with_cooldown(
+                events,
+                &key,
+                Duration::from_secs(3600),
+                AlertSeverity::Warning,
+                "Node Quota Warning",
+                format!("Edge node '{node_name}' has consumed {pct}% of its traffic quota"),
+            );
+        } else {
+            clear_alert_cooldown(&key);
+        }
+    }
+}
 
 pub fn spawn_notification_dispatcher(
     db: Database,
@@ -28,21 +108,37 @@ pub fn spawn_notification_dispatcher(
                         AlertSeverity::Critical => "critical",
                     };
                     let title_lower = alert.title.to_ascii_lowercase();
+                    let slug = canonical_event_slug(&alert.title);
                     for (ch_type, cfg_enc, events_json) in channels {
-                        let filters: Vec<String> =
-                            serde_json::from_str(&events_json).unwrap_or_else(|_| vec!["*".to_owned()]);
+                        let filters: Vec<String> = serde_json::from_str(&events_json)
+                            .unwrap_or_else(|_| vec!["*".to_owned()]);
                         let matched = filters.iter().any(|f| {
                             let fl = f.trim().to_ascii_lowercase();
-                            fl == "*" || fl == severity_str || title_lower.contains(&fl)
+                            fl == "*"
+                                || fl == severity_str
+                                || slug.is_some_and(|s| fl == s)
+                                || (!fl.is_empty() && title_lower.contains(&fl))
                         });
                         if !matched {
                             continue;
                         }
                         if let Ok(cfg_json) = vault.decrypt(&cfg_enc) {
+                            let cfg_hash =
+                                crate::auth::password::sha256_hex(&format!("{ch_type}:{cfg_json}"));
+                            let dedup_key = format!("{cfg_hash}:{}:{}", alert.title, alert.message);
+                            let now = Instant::now();
+                            if let Some(last) = dispatch_dedup().get(&dedup_key)
+                                && now.duration_since(*last) < Duration::from_secs(60)
+                            {
+                                continue;
+                            }
+                            dispatch_dedup().insert(dedup_key, now);
                             let title = alert.title.clone();
                             let message = alert.message.clone();
                             tokio::spawn(async move {
-                                let _ = dispatch_notification(&ch_type, &cfg_json, &title, &message).await;
+                                let _ =
+                                    dispatch_notification(&ch_type, &cfg_json, &title, &message)
+                                        .await;
                             });
                         }
                     }
@@ -81,94 +177,13 @@ fn extract_conn_ip(conn: &Value) -> Option<String> {
 }
 
 fn extract_conn_id(conn: &Value) -> Option<u64> {
-    conn.get("id")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
-}
-
-#[derive(Default)]
-struct IpGuardState {
-    // username -> (ip -> (last_seen, peak_bytes_in_window))
-    ip_bytes: HashMap<String, HashMap<String, (std::time::Instant, u64)>>,
-    // username -> (banned_until, user_id, was_suspended)
-    temp_bans: HashMap<String, (std::time::Instant, uuid::Uuid, bool)>,
-    // username -> cooldown_until (prevents rapid re-ban flapping)
-    cooldowns: HashMap<String, std::time::Instant>,
-}
-
-static IP_GUARD: std::sync::OnceLock<std::sync::Mutex<IpGuardState>> = std::sync::OnceLock::new();
-
-pub fn ip_limit_ban_remaining_mins(username: &str) -> Option<u64> {
-    let guard = IP_GUARD.get_or_init(|| std::sync::Mutex::new(IpGuardState::default()));
-    let lock = guard.lock().ok()?;
-    let (until, _, _) = lock.temp_bans.get(username)?;
-    let now = std::time::Instant::now();
-    if *until <= now {
-        return None;
-    }
-    let secs = until.duration_since(now).as_secs();
-    Some(((secs + 59) / 60).max(1))
-}
-
-fn extract_conn_bytes(conn: &Value) -> u64 {
-    let up = conn
-        .get("upload")
-        .or_else(|| conn.get("bytes_up"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let down = conn
-        .get("download")
-        .or_else(|| conn.get("bytes_down"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    up.saturating_add(down)
+    conn.get("id").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+    })
 }
 
 async fn enforce_ip_limits(db: &Database, zurvan: &ZurvanBridge, events: &EventBus) {
-    let policy = match db.get_setting_raw("ip_limit_policy").await {
-        Ok(Some(raw)) => serde_json::from_str::<crate::routes::system::IpLimitPolicy>(&raw)
-            .unwrap_or_default(),
-        _ => crate::routes::system::IpLimitPolicy::default(),
-    };
-
-    let now = std::time::Instant::now();
-
-    // 1. Always process expired temporary bans (auto-unban + start cooldown)
-    let expired: Vec<(String, uuid::Uuid, bool)> = {
-        let guard = IP_GUARD.get_or_init(|| std::sync::Mutex::new(IpGuardState::default()));
-        let mut lock = guard.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        lock.temp_bans.retain(|uname, (until, uid, was_suspended)| {
-            if *until <= now {
-                out.push((uname.clone(), *uid, *was_suspended));
-                false
-            } else {
-                true
-            }
-        });
-        let cd = Duration::from_secs(policy.cooldown_minutes.max(1) * 60);
-        for (uname, _, _) in &out {
-            lock.cooldowns.insert(uname.clone(), now + cd);
-            lock.ip_bytes.remove(uname);
-        }
-        lock.cooldowns.retain(|_, until| *until > now);
-        out
-    };
-
-    for (uname, uid, was_suspended) in expired {
-        if was_suspended {
-            let _ = db.update_user_status(uid, "active").await;
-        }
-        events.publish_alert(
-            AlertSeverity::Info,
-            "IP Limit Ban Lifted",
-            format!("Temporary IP limit restriction expired for '{uname}'; access restored"),
-        );
-    }
-
-    if !policy.enabled {
-        return;
-    }
-
     let Ok(envelope) = zurvan.api.list_connections().await else {
         return;
     };
@@ -178,241 +193,168 @@ async fn enforce_ip_limits(db: &Database, zurvan: &ZurvanBridge, events: &EventB
     let Ok(users) = db.list_users().await else {
         return;
     };
+    let limits: HashMap<String, usize> = users
+        .into_iter()
+        .filter(|u| u.ip_limit > 0)
+        .filter_map(|u| {
+            usize::try_from(u.ip_limit)
+                .ok()
+                .map(|lim| (u.username, lim))
+        })
+        .collect();
+    if limits.is_empty() {
+        return;
+    }
 
-    let min_bytes = policy.min_active_traffic_mb.saturating_mul(1024 * 1024);
-    let window = Duration::from_secs(policy.detection_window_secs.max(30));
+    let mut seen_ips: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut excess_sessions: HashMap<String, Vec<u64>> = HashMap::new();
 
-    // Aggregate current live bytes per (user, ip) and session IDs
-    let mut live_ip_bytes: HashMap<String, HashMap<String, u64>> = HashMap::new();
-    let mut user_sessions: HashMap<String, Vec<u64>> = HashMap::new();
     for conn in &envelope.connections {
         let Some(username) = extract_conn_user(conn) else {
+            continue;
+        };
+        let Some(&limit) = limits.get(username) else {
             continue;
         };
         let Some(ip) = extract_conn_ip(conn) else {
             continue;
         };
-        let b = extract_conn_bytes(conn);
-        let entry = live_ip_bytes
-            .entry(username.to_owned())
-            .or_default()
-            .entry(ip)
-            .or_insert(0);
-        *entry = entry.saturating_add(b);
-        if let Some(sid) = extract_conn_id(conn) {
-            user_sessions.entry(username.to_owned()).or_default().push(sid);
+        let entry = seen_ips.entry(username.to_owned()).or_default();
+        if entry.contains(&ip) {
+            continue;
+        }
+        if entry.len() < limit {
+            entry.insert(ip);
+        } else if let Some(sid) = extract_conn_id(conn) {
+            excess_sessions
+                .entry(username.to_owned())
+                .or_default()
+                .push(sid);
         }
     }
 
-    // Detect genuine simultaneous multi-IP abuse (ignoring idle/low-traffic IPs & cooldowns)
-    let mut violations: Vec<(String, uuid::Uuid, usize, usize)> = Vec::new();
-    {
-        let guard = IP_GUARD.get_or_init(|| std::sync::Mutex::new(IpGuardState::default()));
-        let mut lock = guard.lock().unwrap_or_else(|e| e.into_inner());
-
-        for (uname, ip_map) in &live_ip_bytes {
-            let tracked = lock.ip_bytes.entry(uname.clone()).or_default();
-            tracked.retain(|_, (seen, _)| now.duration_since(*seen) <= window);
-            for (ip, &bytes) in ip_map {
-                let rec = tracked.entry(ip.clone()).or_insert((now, 0));
-                rec.0 = now;
-                if bytes > rec.1 {
-                    rec.1 = bytes;
-                }
+    for (username, session_ids) in excess_sessions {
+        let limit = limits.get(&username).copied().unwrap_or(0);
+        let mut killed = 0usize;
+        for sid in session_ids {
+            if zurvan.api.kill_session(sid).await.is_ok() {
+                killed += 1;
             }
         }
-
-        for u in &users {
-            if u.status != "active" {
-                continue;
-            }
-            let effective_limit = if u.ip_limit > 0 {
-                u.ip_limit as usize
-            } else if policy.default_ip_limit > 0 {
-                policy.default_ip_limit as usize
-            } else {
-                continue;
-            };
-            if lock.temp_bans.contains_key(&u.username) || lock.cooldowns.contains_key(&u.username) {
-                continue;
-            }
-            let active_heavy_ips = lock
-                .ip_bytes
-                .get(&u.username)
-                .map(|m| {
-                    m.values()
-                        .filter(|(seen, bytes)| {
-                            now.duration_since(*seen) <= window && *bytes >= min_bytes
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
-
-            if active_heavy_ips > effective_limit {
-                let should_suspend = policy.action == "temp_ban" || policy.action == "both";
-                let ban_until = now + Duration::from_secs(policy.ban_minutes.max(1) * 60);
-                lock.temp_bans
-                    .insert(u.username.clone(), (ban_until, u.id, should_suspend));
-                violations.push((u.username.clone(), u.id, active_heavy_ips, effective_limit));
-            }
+        if killed > 0 {
+            events.publish_alert(
+                AlertSeverity::Warning,
+                "IP Limit Exceeded",
+                format!(
+                    "Terminated {killed} excess session(s) for user '{username}' (concurrent IP limit: {limit})"
+                ),
+            );
         }
-    }
-
-    let should_suspend = policy.action == "temp_ban" || policy.action == "both";
-    for (uname, uid, active_cnt, limit) in violations {
-        if should_suspend {
-            if let Some(sids) = user_sessions.get(&uname) {
-                for &sid in sids {
-                    let _ = zurvan.api.kill_session(sid).await;
-                }
-            }
-            let _ = db.update_user_status(uid, "limited").await;
-            let _ = zurvan.api.remove_user(&uname).await;
-        }
-        events.publish_alert(
-            AlertSeverity::Warning,
-            "Smart IP Limit Enforced",
-            format!(
-                "User '{uname}' had {active_cnt} active IPs (>= {} MB each, limit {limit}); restricted for {} min(s)",
-                policy.min_active_traffic_mb,
-                policy.ban_minutes
-            ),
-        );
     }
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn spawn_accounting_task(
-    db: Database,
-    zurvan: ZurvanBridge,
-    events: EventBus,
-    online_users_by_node: std::sync::Arc<
-        dashmap::DashMap<String, (std::time::Instant, std::collections::BTreeMap<String, usize>)>,
-    >,
-) {
+pub fn spawn_accounting_task(state: crate::state::AppState) {
     tokio::spawn(async move {
+        let db = state.db.clone();
+        let zurvan = state.zurvan.clone();
+        let events = state.events.clone();
+        let online_users_by_node = state.online_users_by_node.clone();
+        let mut sync_inbounds = false;
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         loop {
             interval.tick().await;
 
             if let Ok(health) = zurvan.api.health().await {
-                let _ = db.touch_local_node_connections(health.active_connections).await;
+                let _ = db
+                    .touch_local_node_connections(health.active_connections)
+                    .await;
                 online_users_by_node.insert(
                     "local".to_owned(),
                     (std::time::Instant::now(), health.online_users),
                 );
             }
 
-            if let Ok(stats) = zurvan.api.query_stats(true).await {
-                let mut local_up: u64 = 0;
-                let mut local_down: u64 = 0;
-                for item in stats.users {
-                    local_up = local_up.saturating_add(item.bytes_up);
-                    local_down = local_down.saturating_add(item.bytes_down);
-                    if item.bytes_up == 0 && item.bytes_down == 0 {
-                        continue;
-                    }
-                    if let Ok(Some((user_id, status, limit, used))) = db
-                        .record_user_traffic_delta(&item.name, item.bytes_up, item.bytes_down)
-                        .await
-                        && status == "active"
-                        && limit > 0
-                        && used >= limit
-                    {
-                        let _ = db.update_user_status(user_id, "limited").await;
-                        let _ = zurvan.api.remove_user(&item.name).await;
-                        events.publish_alert(
-                            AlertSeverity::Warning,
-                            "Quota Exceeded",
-                            format!("User '{}' reached traffic cap and was suspended", item.name),
-                        );
-                    }
-                }
-                if local_up > 0 || local_down > 0 {
-                    let _ = db.record_local_node_traffic_delta(local_up, local_down).await;
-                }
-                let mut inbound_disabled = false;
-                for item in stats.inbounds {
-                    if item.bytes_up == 0 && item.bytes_down == 0 {
-                        continue;
-                    }
-                    if let Ok(Some((inbound_id, is_enabled, limit, used))) = db
-                        .record_inbound_traffic_delta(&item.name, item.bytes_up, item.bytes_down)
-                        .await
-                        && is_enabled
-                        && limit > 0
-                        && used >= limit
-                    {
-                        let _ = db.set_inbound_enabled(inbound_id, false).await;
-                        inbound_disabled = true;
-                        events.publish_alert(
-                            AlertSeverity::Warning,
-                            "Inbound Traffic Cap Reached",
-                            format!("Inbound '{}' reached its total flow cap and was disabled", item.name),
-                        );
-                    }
-                }
-                if let Ok(expired_inbounds) = db.expire_overdue_inbounds().await {
-                    for tag in expired_inbounds {
-                        inbound_disabled = true;
-                        events.publish_alert(
-                            AlertSeverity::Warning,
-                            "Inbound Expired",
-                            format!("Inbound '{tag}' expired and was disabled"),
-                        );
-                    }
-                }
-                if inbound_disabled
-                    && let (Ok(inbounds), Ok(outbounds), Ok(rules), Ok(rule_sets), Ok(users), Ok(bindings)) = (
-                        db.list_inbounds().await,
-                        db.list_outbounds().await,
-                        db.list_routing_rules().await,
-                        db.list_rule_sets().await,
-                        db.list_users().await,
-                        db.list_all_user_inbound_bindings().await,
-                    )
-                {
-                    let dns = match db.get_setting("split_dns_config").await.ok().flatten() {
-                        Some(raw) => serde_json::from_str(&raw)
-                            .unwrap_or_else(|_| crate::config_gen::default_split_dns()),
-                        None => crate::config_gen::default_split_dns(),
-                    };
-                    let toml = crate::config_gen::synthesize_zurvan_toml(
-                        &inbounds,
-                        &outbounds,
-                        &rules,
-                        &rule_sets,
-                        &dns,
-                        &users,
-                        &bindings,
-                        zurvan.api.base_url(),
-                        None,
-                    );
-                    let _ = zurvan.api.trigger_reload(&toml).await;
-                }
-            }
-
-            if let Ok(reset_count) = db.run_scheduled_traffic_resets().await
-                && reset_count > 0
             {
-                events.publish_alert(
-                    AlertSeverity::Info,
-                    "Scheduled Traffic Reset",
-                    format!("Reset periodic traffic counters for {reset_count} record(s)"),
-                );
-            }
-
-            if let Ok(expired_users) = db.expire_overdue_users().await {
-                for username in expired_users {
-                    let _ = zurvan.api.remove_user(&username).await;
-                    events.publish_alert(
-                        AlertSeverity::Warning,
-                        "Subscription Expired",
-                        format!("User '{username}' expired and was revoked from Zurvan Core"),
-                    );
+                let _lock = state.config_lock.lock().await;
+                if let Ok(stats) = zurvan.api.snapshot().await {
+                    if crate::sync::managed() {
+                        let Ok(id) = db.ensure_local_node().await else {
+                            continue;
+                        };
+                        if !stats.durable || db.pin_ledger(id, stats.runtime_id).await.is_err() {
+                            tracing::error!("local ledger mismatch");
+                            continue;
+                        }
+                    }
+                    match db.apply_snapshot_detailed(None, &stats).await {
+                        Ok((disabled, newly_limited)) => {
+                            sync_inbounds |= !disabled.is_empty();
+                            for username in newly_limited {
+                                publish_alert_with_cooldown(
+                                    &events,
+                                    &format!("user_limited:{username}"),
+                                    Duration::from_secs(1800),
+                                    AlertSeverity::Warning,
+                                    "User Quota Exhausted",
+                                    format!(
+                                        "User '{username}' reached traffic limit and was marked limited"
+                                    ),
+                                );
+                            }
+                            if crate::sync::managed()
+                                && let Err(err) = crate::sync::renew_local(
+                                    &state,
+                                    stats.runtime_id,
+                                    stats.applied_lease,
+                                )
+                                .await
+                            {
+                                tracing::error!(%err,"lease renewal failed");
+                            }
+                        }
+                        Err(err) => tracing::warn!(%err, "accounting transaction failed"),
+                    }
+                }
+                if let Ok(expired) = db.expire_overdue_inbounds().await {
+                    sync_inbounds |= !expired.is_empty();
+                }
+                match db.run_scheduled_traffic_resets().await {
+                    Ok(count) => sync_inbounds |= count > 0,
+                    Err(err) => tracing::warn!(%err, "traffic reset failed"),
+                }
+                match db.expire_overdue_users().await {
+                    Ok(expired_users) => {
+                        for username in expired_users {
+                            publish_alert_with_cooldown(
+                                &events,
+                                &format!("user_expired:{username}"),
+                                Duration::from_secs(1800),
+                                AlertSeverity::Info,
+                                "User Expired",
+                                format!(
+                                    "User '{username}' subscription expired and was deactivated"
+                                ),
+                            );
+                        }
+                    }
+                    Err(err) => tracing::warn!(%err, "expiry processing failed"),
+                }
+                if let Err(err) = crate::sync::drain_revocations(&state).await {
+                    tracing::warn!(%err, "revocation pending, will retry");
+                } else {
+                    match db.apply_plans().await {
+                        Ok(count) => sync_inbounds |= count > 0,
+                        Err(err) => tracing::warn!(%err, "queued plan activation failed"),
+                    }
                 }
             }
-
+            if sync_inbounds {
+                match crate::sync::auto_sync_zurvan(&state, None, "Inbound limit or expiry").await {
+                    Ok(()) => sync_inbounds = false,
+                    Err(err) => tracing::warn!(%err, "inbound update pending"),
+                }
+            }
             enforce_ip_limits(&db, &zurvan, &events).await;
 
             if let Ok(purged) = db.purge_expired_firewall_bans().await
@@ -428,13 +370,19 @@ pub fn spawn_accounting_task(
 
             if let Ok(offline_nodes) = db.mark_stale_nodes_offline(60).await {
                 for node_name in offline_nodes {
-                    events.publish_alert(
+                    publish_alert_with_cooldown(
+                        &events,
+                        &format!("node_offline:{node_name}"),
+                        Duration::from_secs(600),
                         AlertSeverity::Warning,
                         "Node Offline",
-                        format!("Edge node '{node_name}' missed heartbeats for >60s and was marked offline"),
+                        format!(
+                            "Edge node '{node_name}' missed heartbeats for >60s and was marked offline"
+                        ),
                     );
                 }
             }
+            check_node_quota_alerts(&db, &events).await;
         }
     });
 }
@@ -447,7 +395,11 @@ async fn reapply_nftables_silent(db: &Database) -> Result<(), ()> {
         "table inet didvan_guard {\n  chain input {\n    type filter hook input priority 0; policy accept;\n",
     );
     for ban in &bans {
-        let family = if ban.ip_address.contains(':') { "ip6" } else { "ip" };
+        let family = if ban.ip_address.contains(':') {
+            "ip6"
+        } else {
+            "ip"
+        };
         let _ = writeln!(script, "    {family} saddr {} drop", ban.ip_address.trim());
     }
     for ib in inbounds.iter().filter(|i| i.is_enabled) {

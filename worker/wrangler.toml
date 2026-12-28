@@ -1,0 +1,11 @@
+name = "didvan-ingress"
+main = "ingress.mjs"
+compatibility_date = "2026-12-17"
+workers_dev = false
+preview_urls = false
+
+[vars]
+ENABLED = "false"
+PUBLIC_HOST = "edge.example.invalid"
+ORIGIN_HOST = "origin.example.invalid"
+WS_PATH = "/service"

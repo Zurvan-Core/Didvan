@@ -21,6 +21,9 @@ Sustained in: Sidebar navigation rail, primary/secondary action buttons, live ho
 - Display & UI: `Geist` — tight tracking, weight-based hierarchy, sentence case (no all-caps label spam)
 - Mono: `Geist Mono` — all numbers (`tabular-nums`), PIDs, IPs, keys, log lines, and CLI output
 - Banned: `Inter`, serif fonts in dashboard UI, gradient text headers
+- **Bilingual FA/RTL + EN/LTR parity:** Every UI page must ship full Persian (`fa`, RTL, `Vazirmatn`) and English (`en`, LTR, `Geist`) parity, use logical CSS spacing and alignment (`ms-*`, `me-*`, `ps-*`, `pe-*`, `text-start`, `text-end`), flip slide-over drawers by `dir`, and wrap technical tokens (IPs, CIDRs, URIs, `host:port`, latencies such as `28ms`) in `dir="ltr"`.
+  Why: *inferred:* Didvan operators work in both Persian (RTL) and English (LTR) daily; omitting `dir="ltr"` reverses units/values (e.g., `ms19`), and hardcoded English breaks Persian workflows.
+  Source (2026-12-26): "با داده واقعی و فارسی/RTL + انگلیسی سازگار"
 
 ## 4. Components
 - Buttons: `motion.button` with `whileTap={{ scale: 0.97 }}` and pointer-gated hover; `#007BB5` primary, `#6E6E6E` secondary, `#F08700` warning/danger. No outer neon glow.
@@ -28,9 +31,21 @@ Sustained in: Sidebar navigation rail, primary/secondary action buttons, live ho
 - Inputs: Label above, focus ring in `#007BB5`, inline error below in `#F08700`.
 - Loaders: Layout-matched skeleton bars in `#2A2A2A` pulsing smoothly; never generic spinners.
 - Empty & Error states: Actionable empty prompts and inline `#F08700` error banners stating what failed and how to recover.
+- **No raw `*_json` inputs in CRUD/configuration forms:** Never expose raw `match_json`, `settings_json`, `config_json`, `tls_json`, or `transport_json` text inputs to users; always render structured typed fields, visual chip builders, or URI importers and serialize to JSON underneath while preserving unknown extra keys. Raw config editing belongs exclusively in `ConfigIdePage.tsx`. Enforced by `npm --prefix web run check:ui-taste`.
+  Why: Operators expect real protocol fields, presets, and link import rather than hand-writing raw JSON blobs in CRUD forms.
+  Source (2026-12-26): "فرم‌ها JSON خام می‌گیرند (مثل match_json و settings_json)، فیلدهای واقعی پروتکل/Import لینک ندارند" + "فرم ویژوال Rule Builder بدون JSON خام"
 
 ## 5. Layout
-- Asymmetric 12-column CSS Grid (5/7 and 7/5 splits; no rows of identical cookie-cutter cards).
+- **Overview / telemetry dashboards only:** Asymmetric 12-column CSS Grid (5/7 and 7/5 splits; no rows of identical cookie-cutter cards).
+- **CRUD & management pages use the Ledger layout:** Always structure panel management views with a wrapping top scope/filter ribbon, segmented tabs, a full-width operational table or list, and a slide-over Vaul `Drawer` (`EditorDrawer`) for create/edit — never a persistent side-by-side creation form or a split-pane workbench.
+  Why: Persistent side forms make the workspace cluttered and stiff; a full-width Ledger table with slide-over drawers keeps the whole panel familiar and operational (like PasarGuard and 3X-UI).
+  Source (2026-12-26): "فرم ثابت کنار صفحه محیط را شلوغ و خشک کرده است" + "داخل Drawer یا Modal تمیز" + "Ledger خوبه برای کل پنل"
+- **Operational list first, graph second:** On any page combining an editable table/list with a visual canvas (`ReactFlow`, globe, topology diagram), the actionable list/table is always the first default tab and the graph is a secondary tab.
+  Why: *inferred:* Daily operator tasks center on scanning, toggling, reordering, and editing records; leading with a canvas adds an extra click before every routine action.
+  Source (2026-12-26): "تب اول Routing به‌جای لیست قوانین، گراف ReactFlow است" + "آشنا و عملیاتی مثل PasarGuard و 3X-UI"
+- **Explicit Node & Inbound scope visibility:** Every fleet-scoped management view always provides a wrapping top Node scope ribbon (`All Nodes` + individual nodes with `CountryFlag` and count) and renders explicit Node and Inbound scope badges on every row/card.
+  Why: Without a top Node filter and per-row scope badges, operators cannot tell which Node or Inbound executes a given configuration.
+  Source (2026-12-26): "در UI فعلی مشخص نیست هر Outbound و هر قانون Routing روی کدام Node و برای کدام Inbound اجرا می‌شود" + "انتخابگر شفاف Node (همه نودها یا نودهای خاص)، انتخاب چندتایی Inbound"
 - Full viewport uses `min-h-[100dvh]`, never `h-screen`.
 - Collapses cleanly to single column below `768px` with zero horizontal scroll.
 

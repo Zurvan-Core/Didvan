@@ -1,9 +1,17 @@
 {
-  "name": "Didvan — Zurvan Core Control Plane",
+  "name": "Didvan — Zurvan Control Plane",
   "short_name": "Didvan",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#1D1D1D",
   "theme_color": "#007BB5",
-  "description": "Self-hosted Rust & TypeScript 7 proxy management panel for Zurvan Core"
+  "description": "Self-hosted Rust proxy control plane and multi-node fleet manager for Zurvan",
+  "icons": [
+    {
+      "src": "/logo.png",
+      "sizes": "4096x4096",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
 }

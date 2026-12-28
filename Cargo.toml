@@ -14,6 +14,8 @@ edition = "2024"
 rust-version = "1.90"
 license = "AGPL-3.0-only"
 authors = ["Didvan Contributors"]
+documentation = "https://github.com/Zurvan-Core/Didvan/tree/master/docs"
+repository = "https://github.com/Zurvan-Core/Didvan"
 
 [workspace.dependencies]
 didvan-shared = { path = "crates/didvan-shared" }

@@ -16,7 +16,50 @@ pub struct ApiKeyAuthRecord {
     pub created_by: Option<Uuid>,
 }
 
+pub struct LegacyUser {
+    pub username: String,
+    pub limit_bytes: i64,
+    pub token: String,
+}
+
+impl std::fmt::Debug for LegacyUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegacyUser").finish_non_exhaustive()
+    }
+}
+
 impl Database {
+    pub async fn import_legacy(
+        &self,
+        owner: Uuid,
+        users: &[LegacyUser],
+        inbounds: &[didvan_shared::UpsertInboundRequest],
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let node = Self::ensure_local_node_on(&mut tx).await?;
+        for user in users {
+            Self::create_user_on(
+                &mut tx,
+                &user.username,
+                None,
+                "disabled",
+                user.limit_bytes,
+                None,
+                None,
+                0,
+                &user.token,
+                "none",
+                Some(owner),
+            )
+            .await?;
+        }
+        for inbound in inbounds {
+            Self::create_inbound_on(&mut tx, node, inbound).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyView>, DbError> {
         let rows = sqlx::query(
             "SELECT id, name, key_prefix, scope, last_used_at, created_at FROM api_keys ORDER BY created_at DESC",
@@ -68,16 +111,55 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn rotate_edge_api_key(
+        &self,
+        node_id: Uuid,
+        key_prefix: &str,
+        key_hash: &str,
+        created_by: Option<Uuid>,
+    ) -> Result<ApiKeyView, DbError> {
+        let exact_name = format!("edge:{node_id}");
+        let prefix_pattern = format!("edge:{node_id}:%");
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("DELETE FROM api_keys WHERE name = ?1 OR name LIKE ?2")
+            .bind(&exact_name)
+            .bind(&prefix_pattern)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO api_keys (id, name, key_prefix, key_hash, scope, created_by, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'read_only', ?5, ?6)",
+        )
+        .bind(id.to_string())
+        .bind(&exact_name)
+        .bind(key_prefix)
+        .bind(key_hash)
+        .bind(created_by.map(|u| u.to_string()))
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ApiKeyView {
+            id,
+            name: exact_name,
+            key_prefix: key_prefix.to_owned(),
+            scope: "read_only".to_owned(),
+            last_used_at: None,
+            created_at: now,
+        })
+    }
+
     pub async fn get_api_key_by_hash(
         &self,
         key_hash: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, DbError> {
-        let row = sqlx::query(
-            "SELECT id, name, scope, created_by FROM api_keys WHERE key_hash = ?1",
-        )
-        .bind(key_hash)
-        .fetch_optional(self.pool())
-        .await?;
+        let row =
+            sqlx::query("SELECT id, name, scope, created_by FROM api_keys WHERE key_hash = ?1")
+                .bind(key_hash)
+                .fetch_optional(self.pool())
+                .await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -194,7 +276,11 @@ impl Database {
             sqlx::query("SELECT tls_expires_at FROM panel_settings WHERE id = 1")
                 .fetch_optional(self.pool())
                 .await?
-                .and_then(|r| r.try_get::<Option<String>, _>("tls_expires_at").ok().flatten())
+                .and_then(|r| {
+                    r.try_get::<Option<String>, _>("tls_expires_at")
+                        .ok()
+                        .flatten()
+                })
                 .and_then(|s| parse_dt(&s).ok())
         };
 

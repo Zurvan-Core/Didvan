@@ -10,12 +10,12 @@ Thank you for contributing to **Didvan**. Every bug report, documentation fix, p
 
 - **Rust `1.90+`** (Edition 2024; see `rust-toolchain.toml`)
 - **Node.js `22+`** and **`pnpm` `10+`** (build-time only for the embedded web UI)
-- **[Zurvan Core](https://github.com/ZethRise/Zurvan)** (`zurvan` binary on `PATH` or configured via `DIDVAN_ZURVAN_BIN`)
+- **[Zurvan Core](https://github.com/Zurvan-Core/Zurvan)** (`zurvan` binary on `PATH` or configured via `DIDVAN_ZURVAN_BIN`)
 
 ### Running Locally
 
 ```bash
-git clone https://github.com/ZethRise/Didvan.git
+git clone https://github.com/Zurvan-Core/Didvan.git
 cd Didvan
 
 pnpm --dir web install

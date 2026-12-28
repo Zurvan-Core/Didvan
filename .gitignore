@@ -8,5 +8,12 @@ zurvan.toml
 certs/
 backups/
 .agents/
-.env
 .DS_Store
+
+.env
+.env.*
+!.env.example
+*.ledger*
+*.sqlite*
+*.pem
+*.key

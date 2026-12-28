@@ -1,21 +1,37 @@
+import { CoreInventory } from "@/components/core-inventory";
 import { useI18n } from "@/lib/i18n";
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { useQuery } from "@tanstack/react-query";
-import { Activity, GitBranch, KeyRound, Radar, Stethoscope, XCircle } from "lucide-react";
+import { Activity, Database, GitBranch, KeyRound, Radar, RefreshCw, Server, Stethoscope, Terminal, XCircle } from "lucide-react";
 import { motion } from "motion/react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { CopyableField } from "@/components/ui/origin-inputs";
 import { Badge, Button, Card, InlineAlert, Input } from "@/components/ui/primitives";
+import { AppSelect } from "@/components/ui/select";
 import { api, type CliCommandOutput } from "@/lib/api";
 import { STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
-import { formatLabel } from "@/lib/utils";
+import { formatBytes, formatLabel } from "@/lib/utils";
 
 export function ZurvanPage() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const fa = locale === "fa";
+  const [logLevel, setLogLevel] = useState("all");
   const { data: status } = useQuery({
     queryKey: ["zurvan-status"],
     queryFn: api.zurvanStatus,
+    refetchInterval: 5000,
+  });
+
+  const { data: geofiles, refetch: refetchGeofiles } = useQuery({
+    queryKey: ["zurvan-geofiles"],
+    queryFn: api.zurvanGeofiles,
+    refetchInterval: 30_000,
+  });
+
+  const { data: recentLogs, refetch: refetchLogs, isFetching: logsFetching } = useQuery({
+    queryKey: ["zurvan-logs", logLevel],
+    queryFn: () => api.zurvanLogs(logLevel, 120),
     refetchInterval: 5000,
   });
 
@@ -173,6 +189,161 @@ export function ZurvanPage() {
       </motion.div>
 
       <motion.div variants={STAGGER_ITEM} className="grid gap-4 lg:grid-cols-12">
+        <Card className="lg:col-span-7 p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Database className="h-4 w-4 text-[#007BB5]" />
+              {fa ? "نسخه هسته و فایل‌های جغرافیایی (.zrs)" : "Core Version & GeoFiles (.zrs)"}
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy === "geofiles"}
+              onClick={async () => {
+                setBusy("geofiles");
+                try {
+                  const res = await api.zurvanRefreshGeofiles();
+                  await refetchGeofiles();
+                  toast.success(
+                    fa
+                      ? `بروزرسانی فایل‌ها: ${res.refreshed} به‌روز، ${res.skipped} محلی`
+                      : `GeoFiles refreshed: ${res.refreshed} updated, ${res.skipped} local`,
+                  );
+                  if (res.errors.length > 0) {
+                    setToolError(res.errors.join(" · "));
+                  }
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "Refresh failed");
+                } finally {
+                  setBusy(null);
+                }
+              }}
+            >
+              <RefreshCw size={13} className={busy === "geofiles" ? "animate-spin" : ""} />
+              {fa ? "بروزرسانی فایل‌های راه دور" : "Refresh Remote GeoFiles"}
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <Badge tone="blue" className="font-mono">
+              {fa ? "هسته محلی" : "Local Core"}: {geofiles?.local_core_version ?? status?.health?.version ?? "—"}
+            </Badge>
+            <Badge tone="grey" className="font-mono">
+              {geofiles?.binary_path ?? status?.binary_path ?? "zurvan"}
+            </Badge>
+          </div>
+          {(geofiles?.rule_sets ?? []).length === 0 ? (
+            <div className="rounded-lg bg-[#161616] border border-[#6E6E6E]/20 p-3.5 text-xs text-[#FDFDFD]/60">
+              {fa
+                ? "فایل Rule-Set یا GeoFile ثبت نشده است. از بخش مسیریابی اضافه کنید."
+                : "No compiled rule-sets or GeoFiles registered. Add one in Routing."}
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-56 overflow-y-auto">
+              {(geofiles?.rule_sets ?? []).map((rs) => (
+                <div
+                  key={rs.tag}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#161616] border border-[#6E6E6E]/20 px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono font-medium text-[#FDFDFD]">{rs.tag}</div>
+                    <div dir="ltr" className="text-[11px] font-mono text-[#FDFDFD]/55 truncate">
+                      {rs.local_path}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 font-mono">
+                    <Badge tone={rs.exists ? "blue" : "orange"}>
+                      {rs.exists ? formatBytes(rs.size_bytes) : fa ? "ناموجود" : "Missing"}
+                    </Badge>
+                    <Badge tone="grey">{rs.rule_count} {fa ? "قانون" : "rules"}</Badge>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {(geofiles?.node_versions ?? []).length > 0 && (
+            <div className="pt-2 border-t border-[#6E6E6E]/20 space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-[#FDFDFD]/75">
+                <Server size={13} className="text-[#007BB5]" />
+                {fa ? "نسخه Agent و هسته نودهای لبه" : "Edge Node Agent & Core Versions"}
+              </div>
+              <div className="grid gap-1.5 sm:grid-cols-2">
+                {(geofiles?.node_versions ?? []).map((nv) => (
+                  <div
+                    key={nv.node_id}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-[#161616] px-2.5 py-1.5 text-[11px] font-mono"
+                  >
+                    <span className="truncate text-[#FDFDFD]">{nv.node_name}</span>
+                    <span className="text-[#FDFDFD]/65 shrink-0">
+                      A:{nv.agent_version ?? "—"} · C:{nv.core_version ?? "—"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </Card>
+
+        <Card className="lg:col-span-5 p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Terminal className="h-4 w-4 text-[#007BB5]" />
+              {fa ? "لاگ زنده هسته" : "Core Logs"}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <AppSelect
+                value={logLevel}
+                onValueChange={setLogLevel}
+                className="h-8 w-28 text-xs"
+                options={[
+                  { value: "all", label: fa ? "همه سطوح" : "All Levels" },
+                  { value: "info", label: "Info" },
+                  { value: "warn", label: "Warn" },
+                  { value: "error", label: "Error" },
+                ]}
+              />
+              <Button
+                size="icon"
+                variant="ghost"
+                onClick={() => void refetchLogs()}
+                title={fa ? "بروزرسانی لاگ" : "Refresh Logs"}
+              >
+                <RefreshCw size={14} className={logsFetching ? "animate-spin" : ""} />
+              </Button>
+            </div>
+          </div>
+          <div
+            dir="ltr"
+            className="rounded-lg border border-[#6E6E6E]/25 bg-[#161616] p-3 font-mono text-[11px] space-y-1 max-h-72 overflow-y-auto"
+          >
+            {(recentLogs ?? []).length === 0 ? (
+              <div className="text-[#FDFDFD]/50 py-6 text-center">
+                {fa ? "هنوز لاگی از هسته ثبت نشده است." : "No core log entries captured yet."}
+              </div>
+            ) : (
+              (recentLogs ?? []).map((entry, idx) => (
+                <div key={idx} className="flex gap-2 leading-5 break-all">
+                  <span className="text-[#6E6E6E] shrink-0">
+                    {new Date(entry.timestamp).toLocaleTimeString()}
+                  </span>
+                  <span
+                    className={
+                      entry.level.toLowerCase().includes("err") ||
+                      entry.level.toLowerCase().includes("warn")
+                        ? "text-[#F08700] uppercase shrink-0"
+                        : "text-[#007BB5] uppercase shrink-0"
+                    }
+                  >
+                    {entry.level}
+                  </span>
+                  <span className="text-[#FDFDFD]/90">{entry.message}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </Card>
+      </motion.div>
+
+      <motion.div variants={STAGGER_ITEM} className="grid gap-4 lg:grid-cols-12">
         <Card className="lg:col-span-8 p-5 space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-semibold">
@@ -182,7 +353,7 @@ export function ZurvanPage() {
             </Badge>
           </div>
           {(connections ?? []).length === 0 ? (
-            <div className="py-8 text-center text-xs text-[#6E6E6E]">{t("No active proxy sessions reported by Zurvan Core.")}</div>
+            <div className="py-8 text-center text-xs text-[#6E6E6E]">{t("No active proxy sessions reported by Zurvan.")}</div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full min-w-[640px] text-start text-xs">
@@ -280,6 +451,7 @@ export function ZurvanPage() {
           )}
         </Card>
       </motion.div>
+      <CoreInventory/>
     </motion.div>
   );
 }

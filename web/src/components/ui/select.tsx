@@ -13,18 +13,21 @@ export function AppSelect({
   options,
   placeholder,
   className,
+  disabled,
 }: {
   value: string;
   onValueChange: (value: string) => void;
   options: SelectOption[];
   placeholder?: string;
   className?: string;
+  disabled?: boolean;
 }) {
   return (
-    <SelectPrimitive.Root value={value} onValueChange={onValueChange}>
+    <SelectPrimitive.Root value={value} onValueChange={onValueChange} disabled={disabled}>
       <SelectPrimitive.Trigger
+        disabled={disabled}
         className={cn(
-          "flex h-10 w-full items-center justify-between gap-2 rounded-lg border border-[#6E6E6E]/40 bg-[#161616] px-3 py-2 text-sm text-[#FDFDFD] transition-[border-color,box-shadow] duration-150 focus:border-[#007BB5] focus:outline-none focus:ring-2 focus:ring-[#007BB5]/30 cursor-pointer",
+          "flex h-10 w-full items-center justify-between gap-2 rounded-lg border border-[#6E6E6E]/40 bg-[#161616] px-3 py-2 text-sm text-[#FDFDFD] transition-[border-color,box-shadow] duration-150 focus:border-[#007BB5] focus:outline-none focus:ring-2 focus:ring-[#007BB5]/30 cursor-pointer disabled:opacity-45 disabled:pointer-events-none",
           className,
         )}
       >

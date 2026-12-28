@@ -1,0 +1,107 @@
+name: RustOps image
+on:
+  workflow_dispatch:
+    inputs:
+      core_revision:
+        description: Tested Zurvan commit on GHCR (40 lowercase hex digits)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: rustops-image
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    uses: ./.github/workflows/managed-checks.yml
+    permissions:
+      contents: read
+  publish:
+    needs: verify
+    if: github.repository == 'Zurvan-Core/Didvan' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker compose -f docker-compose.managed.yml --env-file .env.example config --quiet
+      - run: DIDVAN_CONTROLLER_URL=https://controller.test DIDVAN_NODE_NAME=lab DIDVAN_API_KEY=lab DIDVAN_ZURVAN_TOKEN=lab docker compose -f deploy/edge/docker-compose.yml config --quiet
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve the pinned core
+        id: core
+        shell: bash
+        env:
+          REVISION: ${{ inputs.core_revision }}
+        run: |
+          set -euo pipefail
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          revision="$REVISION"
+          image="ghcr.io/zurvan-core/zurvan:$revision"
+          docker pull "$image"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "$revision"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          builder: default
+          context: .
+          file: Dockerfile.managed
+          build-args: CORE_IMAGE=${{ steps.core.outputs.image }}
+          platforms: linux/amd64
+          load: true
+          tags: |
+            ghcr.io/zurvan-core/didvan:rustops
+            ghcr.io/zurvan-core/didvan:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.zurvan-core.core.revision=${{ steps.core.outputs.revision }}
+      - name: Check container readiness
+        run: |
+          set -eu
+          export DIDVAN_ZURVAN_TOKEN=$(openssl rand -hex 32)
+          docker network create --internal pair
+          export DIDVAN_MASTER_KEY=$(openssl rand -hex 32)
+          export DIDVAN_INIT_USERNAME=admin DIDVAN_INIT_PASSWORD=$(openssl rand -hex 20)
+          docker run -d --name zurvan --network pair -e DIDVAN_ZURVAN_TOKEN -e ZURVAN_STACK_API=1 -e ZURVAN_LEDGER=/data/core.ledger -v ledger:/data ${{ steps.core.outputs.image }}
+          docker run -d --name didvan --network pair -v panel:/data -e DIDVAN_DATABASE_URL=sqlite:///data/didvan.db -e DIDVAN_ZURVAN_API=http://zurvan:9090 -e DIDVAN_EXTERNAL_CORE=1 -e DIDVAN_HA_STANDBY=1 -e DIDVAN_MASTER_KEY -e DIDVAN_ZURVAN_TOKEN -e DIDVAN_INIT_USERNAME -e DIDVAN_INIT_PASSWORD ghcr.io/zurvan-core/didvan:rustops
+          for binary in zurvan zurvan-reality; do
+            test "$(docker exec didvan sha256sum /usr/local/bin/$binary)" = "$(docker exec zurvan sha256sum /usr/local/bin/$binary)"
+          done
+          docker exec didvan test -x /usr/local/bin/edge.sh
+          docker exec didvan test -x /usr/local/bin/zurvan-reality
+          docker exec didvan curl --fail --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:8443/health
+      - name: Package the tested Linux binaries
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          for bin in didvan-server didvan-agent didvan-migrate didvan-backup; do
+            docker cp didvan:/usr/local/bin/"$bin" "target/release/$bin"
+          done
+          bash packaging/package-release.sh dist
+          (cd dist && sha256sum --strict -c SHA256SUMS)
+      - name: Publish tested image
+        run: |
+          docker push ghcr.io/zurvan-core/didvan:${{ github.sha }}
+          docker push ghcr.io/zurvan-core/didvan:rustops
+      - name: Export a short-lived offline deployment bundle
+        run: |
+          set -euo pipefail
+          docker image inspect ghcr.io/zurvan-core/didvan:${{ github.sha }} --format '{{.Id}}' > dist/image.id
+          docker save ghcr.io/zurvan-core/didvan:${{ github.sha }} | gzip -1 > dist/image.tar.gz
+          (cd dist && sha256sum image.tar.gz image.id > deployment.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: didvan-linux-amd64-${{ github.sha }}
+          path: dist/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error

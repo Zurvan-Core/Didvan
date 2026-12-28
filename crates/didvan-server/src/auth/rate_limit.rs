@@ -39,6 +39,21 @@ impl RateLimiter {
     pub fn reset(&self, key: &str) {
         self.buckets.remove(key);
     }
+
+    pub fn attempt_count(&self, key: &str) -> usize {
+        let now = Instant::now();
+        let Some(mut entry) = self.buckets.get_mut(key) else {
+            return 0;
+        };
+        while let Some(&front) = entry.front() {
+            if now.duration_since(front) > self.window {
+                entry.pop_front();
+            } else {
+                break;
+            }
+        }
+        entry.len()
+    }
 }
 
 #[cfg(test)]

@@ -17,7 +17,8 @@ import { EASE_OUT, SPRING_TACTILE } from "@/lib/motion";
 import { formatBytes } from "@/lib/utils";
 
 export function GroupsPage() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const [disabled,setDisabled]=useState(false);
   const [search, setSearch] = useState("");
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<InboundGroupRecord | null>(null);
@@ -100,12 +101,16 @@ export function GroupsPage() {
   }, [groups]);
 
   const totalGroupTraffic = useMemo(
-    () => groups.reduce((acc, g) => acc + (g.traffic_used_bytes ?? 0), 0),
-    [groups],
+    () => {
+      const members = new Set(groups.flatMap(g => g.user_ids ?? []));
+      return users.reduce((acc, u) => members.has(u.id) ? acc + u.traffic_used_bytes : acc, 0);
+    },
+    [groups,users],
   );
 
   const openCreate = () => {
     setEditing(null);
+    setDisabled(false);
     setName("");
     setDescription("");
     setSelectedInbounds([]);
@@ -115,6 +120,7 @@ export function GroupsPage() {
 
   const openEdit = (g: InboundGroupRecord) => {
     setEditing(g);
+    setDisabled(g.is_disabled);
     setName(g.name);
     setDescription(g.description);
     setSelectedInbounds([...g.inbound_ids]);
@@ -141,6 +147,7 @@ export function GroupsPage() {
       const payload = {
         name: trimmed,
         description: description.trim(),
+        is_disabled: disabled,
         inbound_ids: selectedInbounds,
       };
       if (editing) {
@@ -291,7 +298,7 @@ export function GroupsPage() {
               <div className="space-y-3">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="truncate text-sm font-semibold text-[#FDFDFD]">{g.name}</div>
+                    <div className="truncate text-sm font-semibold text-[#FDFDFD]">{g.name} {g.is_disabled && <Badge tone="orange">{locale==="fa"?"غیرفعال":"Disabled"}</Badge>}</div>
                     {g.description && (
                       <div className="mt-0.5 line-clamp-2 text-xs text-[#6E6E6E]">
                         {g.description}
@@ -395,6 +402,10 @@ export function GroupsPage() {
                   </button>
                 </div>
 
+                <label className="flex items-center justify-between gap-4 text-sm">
+                  {locale==="fa"?"اعطای دسترسی از طریق این گروه":"Grant access through this group"}
+                  <Switch checked={!disabled} onCheckedChange={v=>setDisabled(!v)}/>
+                </label>
                 {formError && <InlineAlert message={formError} />}
 
                 <div className="space-y-3">

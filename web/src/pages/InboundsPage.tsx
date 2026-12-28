@@ -1,4 +1,6 @@
+import {ConfirmAction} from "@/components/confirm-action";
 import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import {
   Copy,
   Network,
@@ -6,7 +8,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Trash2,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { useMemo, useState } from "react";
@@ -14,6 +15,9 @@ import { toast } from "sonner";
 import { InboundEditorModal } from "@/components/inbounds/InboundEditorModal";
 import { Badge, Button, Card, Input } from "@/components/ui/primitives";
 import { Switch } from "@/components/ui/switch";
+import {hostQuery,standard} from "@/lib/hosts";
+import {useFleet} from "@/components/fleet";
+import {AppSelect} from "@/components/ui/select";
 import { proxyApi, type InboundRecord } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
@@ -41,11 +45,17 @@ function formatBytes(bytes: number): string {
 }
 
 export function InboundsPage() {
+  const navigate = useNavigate();
   const { data: inbounds, refetch } = useQuery({
     queryKey: ["inbounds"],
     queryFn: proxyApi.listInbounds,
   });
 
+  const fleet=useFleet();
+  const groups=useQuery({queryKey:["inbound-groups"],queryFn:proxyApi.listInboundGroups,enabled:fleet.admin});
+  const hosts=useQuery({...hostQuery,enabled:fleet.superAdmin});
+  const [node,byNode]=useState("all");
+  const [group,byGroup]=useState("all");
   const [search, setSearch] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [editingInbound, setEditingInbound] = useState<InboundRecord | null>(null);
@@ -54,6 +64,8 @@ export function InboundsPage() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (inbounds ?? []).filter((ib) => {
+      if(node!=="all"&&!fleet.row(node)?.inbound_ids.includes(ib.id))return false;
+      if(group!=="all"&&!groups.data?.find(g=>g.id===group)?.inbound_ids.includes(ib.id))return false;
       if (!q) return true;
       return (
         ib.tag.toLowerCase().includes(q) ||
@@ -62,7 +74,7 @@ export function InboundsPage() {
         String(ib.port).includes(q)
       );
     });
-  }, [inbounds, search]);
+  }, [inbounds, search,node,group,groups.data,fleet]);
 
   const enabledCount = (inbounds ?? []).filter((i) => i.is_enabled).length;
 
@@ -71,7 +83,7 @@ export function InboundsPage() {
     try {
       const synth = await proxyApi.synthesizeConfig();
       await proxyApi.reloadConfig(synth.config_toml, "Apply inbounds from panel");
-      toast.success(t("Zurvan Core hot-reloaded with active inbounds"));
+      toast.success(t("Zurvan hot-reloaded with active inbounds"));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("Failed to apply config"));
     } finally {
@@ -205,6 +217,10 @@ export function InboundsPage() {
         </div>
       </motion.div>
 
+      {fleet.admin&&<motion.div variants={STAGGER_ITEM} className="grid grid-cols-2 gap-3 sm:max-w-xl">
+        <AppSelect value={node} onValueChange={byNode} options={[{value:"all",label:fleet.fa?"همه نودها":"All Nodes"},...fleet.items.map(n=>({value:n.id,label:n.name}))]}/>
+        <AppSelect value={group} onValueChange={byGroup} options={[{value:"all",label:fleet.fa?"همه گروه‌ها":"All Groups"},...(groups.data??[]).map(g=>({value:g.id,label:g.name}))]}/>
+      </motion.div>}
       <motion.div variants={STAGGER_ITEM}>
         <Card className="overflow-hidden p-0">
           {filtered.length === 0 ? (
@@ -222,7 +238,7 @@ export function InboundsPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[760px] text-start text-xs">
+              <table className="inbound-table w-full min-w-[760px] text-start text-xs">
                 <thead>
                   <tr className="border-b border-[#6E6E6E]/25 bg-[#1D1D1D] text-[11px] font-semibold tracking-wider text-[#6E6E6E] uppercase">
                     <th className="px-4 py-3 whitespace-nowrap">{t("inbounds.colEnabled")}</th>
@@ -264,8 +280,24 @@ export function InboundsPage() {
                         <td className="px-4 py-3">
                           <div className="font-medium text-[#FDFDFD]">{ib.remark || ib.tag}</div>
                           <div className="font-mono text-[11px] text-[#6E6E6E]">
-                            {ib.listen}:{ib.port}
+                            <bdi>{ib.tag} · {ib.listen}:{ib.port}</bdi>
                           </div>
+                          {fleet.admin&&<div className="flex flex-wrap gap-2 mt-1 text-xs">
+                            {fleet.items.filter(n=>fleet.row(n.id)?.inbound_ids.includes(ib.id)).map(n=><span key={n.id}>{n.name}</span>)}
+                            {groups.data?.filter(g=>g.inbound_ids.includes(ib.id)).map(g=><Badge key={g.id} tone={g.is_disabled?"orange":"grey"}>{g.name}</Badge>)}
+                            {fleet.superAdmin && standard(ib) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void navigate({ to: "/hosts", search: { inbound: ib.id } as never })
+                                }
+                                className="border-0 bg-transparent p-0 text-[#007BB5] hover:underline underline-offset-4 cursor-pointer font-medium"
+                              >
+                                {fleet.fa ? "هاست‌ها" : "Hosts"} ·{" "}
+                                {hosts.data?.hosts.filter((h) => h.inbound_id === ib.id).length ?? "—"}
+                              </button>
+                            )}
+                          </div>}
                         </td>
                         <td className="px-4 py-3 font-mono font-medium text-[#FDFDFD]">
                           {ib.port}
@@ -307,14 +339,7 @@ export function InboundsPage() {
                             >
                               <Copy className="h-3.5 w-3.5" />
                             </button>
-                            <button
-                              type="button"
-                              title={t("Delete Inbound")}
-                              onClick={() => void handleDelete(ib)}
-                              className="rounded-md bg-transparent p-1.5 text-[#F08700] transition-colors hover:text-[#FDFDFD]"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                            <ConfirmAction label={fleet.fa?"حذف":"Delete"} description={ib.tag+" · "+(fleet.fa?"دسترسی کاربران این اینباند قطع می‌شود. هاست‌های آن بدون اینباند باقی می‌مانند.":"Disconnect clients and detach hosts from this inbound?")} run={()=>handleDelete(ib)}/>
                           </div>
                         </td>
                       </tr>

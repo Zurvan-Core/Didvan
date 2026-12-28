@@ -1,5 +1,7 @@
 # Agent Rules — Didvan
 
+Before building or changing UI, read DESIGN.md.
+
 ## 1. Code Comments (Strictly Forbidden)
 
 - No comments, comment blocks, doc comments, inline comments, TODO/FIXME notes, or any other sort of comment are allowed anywhere in the code.

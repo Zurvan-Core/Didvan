@@ -1,9 +1,12 @@
 import {
   BarChart3,
+  Percent,
   BookOpen,
   ChevronDown,
   Command as CommandIcon,
   Cpu,
+  Cloud,
+  ExternalLink,
   FileCode2,
   Flame,
   Globe,
@@ -13,6 +16,7 @@ import {
   LogOut,
   Menu,
   Network,
+  Cable,
   PanelLeftClose,
   PanelLeftOpen,
   Route,
@@ -21,17 +25,14 @@ import {
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
-  Star,
   Users,
-  Waypoints,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 import { Badge, Button } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
-import { getBasePath, systemApi, type AdminView } from "@/lib/api";
+import { getBasePath, type AdminView } from "@/lib/api";
 import { useI18n, type Locale } from "@/lib/i18n";
 import { EASE_OUT, SPRING_RAIL, SPRING_TACTILE } from "@/lib/motion";
 import { cn } from "@/lib/utils";
@@ -50,35 +51,33 @@ interface NavGroup {
   children?: NavSubItem[];
 }
 
-const NAV_GROUPS: NavGroup[] = [
+export const NAV_GROUPS: NavGroup[] = [
   {
     id: "overview",
     path: "/",
     labelKey: "nav.overview",
     icon: LayoutDashboard,
-    children: [
-      { path: "/", labelKey: "nav.overviewDashboard", icon: LayoutDashboard },
-      { path: "/quality-control", labelKey: "nav.qualityControl", icon: BarChart3 },
-    ],
   },
+  { id: "clients", path: "/users", labelKey: "nav.users", icon: Users },
+  { id: "groups", path: "/groups", labelKey: "nav.groups", icon: Layers },
+  {
+    id: "subscriptions",
+    path: "/subscriptions",
+    labelKey: "nav.subscriptions",
+    icon: BookOpen,
+  },
+  { id: "quality-control", path: "/quality-control", labelKey: "nav.qualityControl", icon: BarChart3 },
+  { id: "rates", path: "/traffic-rates", labelKey: "nav.rates", icon: Percent },
+  { id: "nodes", path: "/nodes", labelKey: "nav.nodes", icon: Server },
+  { id: "tunnels", path: "/tunnels", labelKey: "nav.tunnels", icon: Cable },
   {
     id: "inbounds",
     path: "/inbounds",
     labelKey: "nav.inbounds",
     icon: Network,
   },
-  {
-    id: "groups",
-    path: "/groups",
-    labelKey: "nav.groups",
-    icon: Layers,
-  },
-  {
-    id: "clients",
-    path: "/users",
-    labelKey: "nav.users",
-    icon: Users,
-  },
+  { id: "hosts", path: "/hosts", labelKey: "nav.hosts", icon: Globe },
+  { id: "workers", path: "/workers", labelKey: "nav.workers", icon: Cloud },
   {
     id: "zurvan",
     path: "/zurvan",
@@ -86,37 +85,48 @@ const NAV_GROUPS: NavGroup[] = [
     icon: SlidersHorizontal,
     children: [
       { path: "/zurvan", labelKey: "nav.zurvan", icon: Cpu },
-      { path: "/outbounds", labelKey: "nav.outbounds", icon: Waypoints },
       { path: "/routing", labelKey: "nav.routing", icon: Route },
       { path: "/config", labelKey: "nav.config", icon: FileCode2 },
     ],
   },
   {
-    id: "nodes",
-    path: "/nodes",
-    labelKey: "nav.nodes",
-    icon: Server,
+    id: "operations",
+    path: "/operations",
+    labelKey: "nav.operations",
+    icon: Flame,
   },
-  {
-    id: "api-docs",
-    path: "/api-docs",
-    labelKey: "nav.apiDocs",
-    icon: BookOpen,
-  },
+  { id: "system", path: "/system", labelKey: "nav.system", icon: Settings2 },
   {
     id: "settings",
     path: "/settings",
     labelKey: "nav.settings",
     icon: Settings,
     children: [
-      { path: "/settings", labelKey: "nav.panelSettings", icon: SlidersHorizontal },
+      {
+        path: "/settings",
+        labelKey: "nav.panelSettings",
+        icon: SlidersHorizontal,
+      },
       { path: "/security", labelKey: "nav.security", icon: ShieldCheck },
       { path: "/api-keys", labelKey: "nav.apiKeys", icon: KeyRound },
-      { path: "/operations", labelKey: "nav.operations", icon: Flame },
-      { path: "/system", labelKey: "nav.system", icon: Settings2 },
+      { path: "/api-docs", labelKey: "nav.apiDocs", icon: BookOpen },
     ],
   },
 ];
+
+export function canVisit(
+  id: string,
+  admin: AdminView,
+  permissions?: Record<string, "none" | "read" | "write">,
+) {
+  if (admin.role === "super_admin") return true;
+  if (id === "quality-control" || id === "tunnels" || id === "workers" || id === "rates") return false;
+  if (id === "cores" || id === "hosts") {
+    const level = permissions?.[id];
+    return level === "read" || level === "write";
+  }
+  return true;
+}
 
 function groupContainsPath(group: NavGroup, path: string): boolean {
   if (group.path === path) return true;
@@ -126,6 +136,7 @@ function groupContainsPath(group: NavGroup, path: string): boolean {
 export function AppShell({
   currentPath,
   admin,
+  permissions,
   wsConnected,
   onNavigate,
   onOpenCommand,
@@ -134,6 +145,7 @@ export function AppShell({
 }: {
   currentPath: string;
   admin: AdminView;
+  permissions?: Record<string, "none" | "read" | "write">;
   wsConnected: boolean;
   onNavigate: (path: string) => void;
   onOpenCommand: () => void;
@@ -141,11 +153,17 @@ export function AppShell({
   children: ReactNode;
 }) {
   const { t, dir, locale, setLocale } = useI18n();
-  const { data: ghRepo } = useQuery({
-    queryKey: ["github-stars"],
-    queryFn: systemApi.githubStars,
-    staleTime: 30 * 60 * 1000,
-  });
+  const docsUrl = "https://github.com/Zurvan-Core/Didvan/tree/master/docs";
+  const repoUrl = "https://github.com/Zurvan-Core/Didvan";
+  const sections: Record<string, string> = {
+    clients: locale === "fa" ? "کاربران و اشتراک" : "Clients & Access",
+    nodes: locale === "fa" ? "زیرساخت" : "Infrastructure",
+    operations: locale === "fa" ? "مدیریت" : "Administration",
+  };
+  const current = NAV_GROUPS.find((g) => groupContainsPath(g, currentPath));
+  const title =
+    current?.children?.find((c) => c.path === currentPath)?.labelKey ??
+    current?.labelKey;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     return localStorage.getItem("didvan_sidebar_collapsed") === "1";
@@ -167,7 +185,9 @@ export function AppShell({
   useEffect(() => {
     for (const g of NAV_GROUPS) {
       if (g.children && groupContainsPath(g, currentPath)) {
-        setOpenGroups((prev) => (prev[g.id] ? prev : { ...prev, [g.id]: true }));
+        setOpenGroups((prev) =>
+          prev[g.id] ? prev : { ...prev, [g.id]: true },
+        );
       }
     }
   }, [currentPath]);
@@ -182,21 +202,37 @@ export function AppShell({
     return (
       <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto overflow-x-hidden">
         {NAV_GROUPS.map((group) => {
+          if (!canVisit(group.id, admin, permissions)) return null;
           const Icon = group.icon;
-          const hasChildren = Boolean(group.children && group.children.length > 0);
+          const hasChildren = Boolean(
+            group.children && group.children.length > 0,
+          );
           const isGroupOpen = Boolean(openGroups[group.id]);
           const isLeafActive = !hasChildren && currentPath === group.path;
-          const isChildActive = hasChildren && groupContainsPath(group, currentPath);
+          const isChildActive =
+            hasChildren && groupContainsPath(group, currentPath);
 
           return (
             <div key={group.id} className="space-y-1">
+              {sections[group.id] && (
+                <div className="pt-3 pb-1 px-3 text-xs font-medium text-[#FDFDFD]/60">
+                  {isIconOnly ? (
+                    <hr className="border-[#6E6E6E]/40" />
+                  ) : (
+                    sections[group.id]
+                  )}
+                </div>
+              )}
               <motion.button
                 type="button"
                 title={isIconOnly ? t(group.labelKey) : undefined}
                 whileTap={{ scale: 0.97 }}
                 transition={SPRING_TACTILE}
                 onClick={() => {
-                  if (hasChildren && !isIconOnly) {
+                  if (hasChildren && isIconOnly) {
+                    setCollapsed(false);
+                    setOpenGroups((prev) => ({ ...prev, [group.id]: true }));
+                  } else if (hasChildren) {
                     toggleGroup(group.id);
                   } else {
                     onNavigate(group.path);
@@ -205,7 +241,9 @@ export function AppShell({
                 }}
                 className={cn(
                   "relative w-full flex items-center rounded-lg text-sm transition-[color,background-color] duration-150 select-none cursor-pointer border-0",
-                  isIconOnly ? "justify-center px-0 py-2.5" : "justify-between px-3 py-2.5",
+                  isIconOnly
+                    ? "justify-center px-0 py-2"
+                    : "justify-between px-3 py-2",
                   isLeafActive || (isIconOnly && isChildActive)
                     ? "text-[#FDFDFD] font-medium"
                     : isChildActive
@@ -213,26 +251,32 @@ export function AppShell({
                       : "text-[#FDFDFD]/75 hover:text-[#FDFDFD] hover:bg-[#242424]",
                 )}
               >
-                {(isLeafActive || (isIconOnly && isChildActive)) && !isMobile && (
-                  <motion.div
-                    layoutId="didvan-nav-rail"
-                    transition={SPRING_RAIL}
-                    className="absolute inset-0 rounded-lg bg-[#007BB5]"
-                  />
-                )}
-                {(isLeafActive || (isIconOnly && isChildActive)) && isMobile && (
-                  <div className="absolute inset-0 rounded-lg bg-[#007BB5]" />
-                )}
+                {(isLeafActive || (isIconOnly && isChildActive)) &&
+                  !isMobile && (
+                    <motion.div
+                      layoutId="didvan-nav-rail"
+                      transition={SPRING_RAIL}
+                      className="absolute inset-0 rounded-lg bg-[#007BB5]"
+                    />
+                  )}
+                {(isLeafActive || (isIconOnly && isChildActive)) &&
+                  isMobile && (
+                    <div className="absolute inset-0 rounded-lg bg-[#007BB5]" />
+                  )}
 
                 <span className="relative z-10 flex items-center gap-2.5 min-w-0">
                   <Icon
                     className={cn(
                       "h-4 w-4 shrink-0 transition-[color] duration-150",
-                      isLeafActive || isChildActive ? "text-[#FDFDFD]" : "text-[#6E6E6E]",
+                      isLeafActive || isChildActive
+                        ? "text-[#FDFDFD]"
+                        : "text-[#6E6E6E]",
                     )}
                     strokeWidth={isLeafActive || isChildActive ? 2 : 1.75}
                   />
-                  {!isIconOnly && <span className="truncate">{t(group.labelKey)}</span>}
+                  {!isIconOnly && (
+                    <span className="truncate">{t(group.labelKey)}</span>
+                  )}
                 </span>
 
                 {hasChildren && !isIconOnly && (
@@ -294,7 +338,9 @@ export function AppShell({
                               )}
                               strokeWidth={active ? 2 : 1.75}
                             />
-                            <span className="relative z-10 truncate">{label}</span>
+                            <span className="relative z-10 truncate">
+                              {label}
+                            </span>
                           </motion.button>
                         );
                       })}
@@ -324,18 +370,23 @@ export function AppShell({
           )}
         >
           {!collapsed && (
-            <div className="flex items-center gap-2.5 min-w-0">
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.97 }}
+              transition={SPRING_TACTILE}
+              onClick={() => onNavigate("/")}
+              title={locale === "fa" ? "صفحه اصلی پنل دیدوان" : "Didvan Overview"}
+              className="flex items-center gap-2.5 min-w-0 border-0 bg-transparent p-0 text-[#FDFDFD] cursor-pointer text-start"
+            >
               <img
                 src={`${getBasePath()}/logo.png`}
-                alt="Didvan"
-                className="h-8 w-8 shrink-0 rounded-lg object-cover"
+                alt={locale === "fa" ? "دیدوان" : "Didvan"}
+                className="h-8 w-8 shrink-0 object-contain"
               />
-              <div className="min-w-0">
-                <div className="text-sm font-semibold tracking-tight leading-none truncate">
-                  Didvan
-                </div>
-              </div>
-            </div>
+              <span className="text-lg font-semibold tracking-tight leading-none truncate">
+                {locale === "fa" ? "دیدوان" : "Didvan"}
+              </span>
+            </motion.button>
           )}
 
           <motion.button
@@ -343,8 +394,12 @@ export function AppShell({
             whileTap={{ scale: 0.92 }}
             transition={SPRING_TACTILE}
             onClick={() => setCollapsed((c) => !c)}
-            title={collapsed ? t("shell.expandSidebar") : t("shell.minimizeSidebar")}
-            aria-label={collapsed ? t("shell.expandSidebar") : t("shell.minimizeSidebar")}
+            title={
+              collapsed ? t("shell.expandSidebar") : t("shell.minimizeSidebar")
+            }
+            aria-label={
+              collapsed ? t("shell.expandSidebar") : t("shell.minimizeSidebar")
+            }
             className="h-8 w-8 shrink-0 rounded-lg border-0 bg-transparent flex items-center justify-center text-[#6E6E6E] hover:text-[#FDFDFD] hover:bg-[#242424] transition-[background-color,color] duration-150 cursor-pointer"
           >
             {collapsed ? (
@@ -357,33 +412,6 @@ export function AppShell({
 
         {renderNavList(false)}
 
-        <div className="px-2.5 pb-2.5 shrink-0">
-          <a
-            href={ghRepo?.url ?? "https://github.com/Zurvan-Core/Didvan"}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={locale === "fa" ? "حمایت از پروژه در گیت‌هاب (ستاره بدهید)" : "Star Didvan on GitHub"}
-            className={cn(
-              "group flex items-center rounded-lg border border-[#6E6E6E]/25 bg-[#1D1D1D] hover:border-[#F08700]/60 hover:bg-[#242424] transition-colors",
-              collapsed ? "justify-center p-2" : "justify-between px-3 py-2 gap-2",
-            )}
-          >
-            <span className="flex items-center gap-2 min-w-0">
-              <Star className="h-3.5 w-3.5 shrink-0 text-[#F08700] group-hover:fill-[#F08700] transition-colors" />
-              {!collapsed && (
-                <span className="text-[11px] font-medium text-[#FDFDFD]/85 truncate">
-                  {locale === "fa" ? "ستاره در گیت‌هاب" : "Star on GitHub"}
-                </span>
-              )}
-            </span>
-            {!collapsed && (
-              <span className="rounded-md bg-[#242424] group-hover:bg-[#161616] px-1.5 py-0.5 text-[10px] font-mono text-[#F08700] shrink-0">
-                ★ {ghRepo?.stars ?? "—"}
-              </span>
-            )}
-          </a>
-        </div>
-
         <div className="p-3 border-t border-[#6E6E6E]/25 shrink-0">
           <div
             className={cn(
@@ -393,10 +421,17 @@ export function AppShell({
           >
             {!collapsed && (
               <div className="min-w-0">
-                <div className="font-medium text-sm text-[#FDFDFD] truncate">{admin.username}</div>
+                <div className="font-medium text-sm text-[#FDFDFD] truncate">
+                  {admin.username}
+                </div>
               </div>
             )}
-            <Button variant="ghost" size="icon" onClick={onLogout} title={t("shell.signOut")}>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={onLogout}
+              title={t("shell.signOut")}
+            >
               <LogOut className="h-4 w-4" strokeWidth={1.75} />
             </Button>
           </div>
@@ -422,19 +457,43 @@ export function AppShell({
               className="w-64 h-full bg-[#161616] border-e border-[#6E6E6E]/30 flex flex-col"
             >
               <div className="h-14 px-4 flex items-center justify-between border-b border-[#6E6E6E]/25">
-                <span className="text-sm font-semibold">Didvan</span>
-                <Button variant="ghost" size="icon" onClick={() => setMobileMenuOpen(false)}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onNavigate("/");
+                    setMobileMenuOpen(false);
+                  }}
+                  className="flex items-center gap-2.5 border-0 bg-transparent p-0 text-[#FDFDFD] cursor-pointer"
+                >
+                  <img
+                    src={`${getBasePath()}/logo.png`}
+                    alt={locale === "fa" ? "دیدوان" : "Didvan"}
+                    className="h-7 w-7 shrink-0 object-contain"
+                  />
+                  <span className="text-sm font-semibold">
+                    {locale === "fa" ? "دیدوان" : "Didvan"}
+                  </span>
+                </button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => setMobileMenuOpen(false)}
+                >
                   <X className="h-4 w-4" />
                 </Button>
               </div>
               {renderNavList(true)}
+              <Button className="m-3" variant="secondary" onClick={onLogout}>
+                <LogOut size={15} />
+                {admin.username} · {t("shell.signOut")}
+              </Button>
             </motion.aside>
           </motion.div>
         )}
       </AnimatePresence>
 
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-y-auto">
-        <header className="h-14 border-b border-[#6E6E6E]/25 bg-[#1D1D1D] px-4 sm:px-6 flex items-center justify-between gap-3 sticky top-0 z-20">
+        <header className="h-16 shrink-0 border-b border-[#6E6E6E]/25 bg-[#1D1D1D] px-4 sm:px-6 flex items-center justify-between gap-3 sticky top-0 z-20">
           <div className="flex items-center gap-2.5">
             <Button
               variant="ghost"
@@ -445,22 +504,56 @@ export function AppShell({
             >
               <Menu className="h-4 w-4" />
             </Button>
+            {title && (
+              <div className="hidden lg:flex items-center gap-3 text-sm me-4">
+                <span className="text-[#FDFDFD]/60">
+                  {locale === "fa" ? "دیدوان" : "Didvan"}
+                </span>
+                <span className="opacity-50">/</span>
+                <strong>{t(title)}</strong>
+              </div>
+            )}
             <motion.button
               type="button"
               whileTap={{ scale: 0.97 }}
               transition={SPRING_TACTILE}
+              aria-label={t("shell.command")}
               onClick={onOpenCommand}
               className="flex items-center gap-2 rounded-lg border-0 bg-[#242424] px-3 py-1.5 text-xs text-[#FDFDFD]/80 hover:text-[#FDFDFD] hover:bg-[#2C2C2C] transition-[background-color,color] duration-150 cursor-pointer"
             >
-              <CommandIcon className="h-3.5 w-3.5 text-[#007BB5]" strokeWidth={1.75} />
+              <CommandIcon
+                className="h-3.5 w-3.5 text-[#007BB5]"
+                strokeWidth={1.75}
+              />
               <span className="hidden sm:inline">{t("shell.command")}</span>
-              <kbd className="ms-1 rounded bg-[#161616] px-1.5 py-0.5 text-[10px] font-mono text-[#FDFDFD]/80">
-                ⌘K
+              <kbd className="hidden sm:inline whitespace-nowrap ms-1 rounded bg-[#161616] px-1.5 py-0.5 text-[10px] font-mono text-[#FDFDFD]/80">
+                Ctrl K
               </kbd>
             </motion.button>
           </div>
 
           <div className="flex items-center gap-2.5">
+            <a
+              href={docsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={locale === "fa" ? "مستندات رسمی" : "Official Documentation"}
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-[#242424] hover:bg-[#2C2C2C] px-2.5 py-1.5 text-xs font-medium text-[#FDFDFD]/85 hover:text-[#FDFDFD] transition-[background-color,color] duration-150"
+            >
+              <BookOpen className="h-3.5 w-3.5 text-[#007BB5]" strokeWidth={1.75} />
+              <span>{t("shell.docs")}</span>
+              <ExternalLink className="h-3 w-3 text-[#6E6E6E]" strokeWidth={1.75} />
+            </a>
+            <a
+              href={repoUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="GitHub — Zurvan-Core/Didvan"
+              className="hidden lg:inline-flex items-center gap-1 rounded-lg bg-[#242424] hover:bg-[#2C2C2C] px-2.5 py-1.5 text-xs font-mono text-[#FDFDFD]/80 hover:text-[#FDFDFD] transition-[background-color,color] duration-150"
+            >
+              <span>GitHub</span>
+              <ExternalLink className="h-3 w-3 text-[#6E6E6E]" strokeWidth={1.75} />
+            </a>
             <Badge tone={wsConnected ? "blue" : "orange"}>
               <span
                 className={cn(
@@ -472,14 +565,17 @@ export function AppShell({
             </Badge>
 
             <div className="flex items-center gap-1.5">
-              <Globe className="h-3.5 w-3.5 text-[#6E6E6E] shrink-0" strokeWidth={1.75} />
+              <Globe
+                className="h-3.5 w-3.5 text-[#6E6E6E] shrink-0"
+                strokeWidth={1.75}
+              />
               <AppSelect
                 value={locale}
                 onValueChange={(v) => setLocale(v as Locale)}
-                className="h-8 w-28 border-0 bg-[#242424] text-xs px-2.5"
+                className="h-8 w-20 sm:w-28 border-0 bg-[#242424] text-xs px-2.5"
                 options={[
                   { value: "en", label: "EN" },
-                  { value: "fa", label: "FA (RTL)" },
+                  { value: "fa", label: "FA" },
                   { value: "ru", label: "RU" },
                   { value: "zh", label: "ZH" },
                 ]}
@@ -488,7 +584,7 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 w-full overflow-x-hidden">
+        <main className="didvan-content flex-1 p-4 sm:p-6 xl:p-8 w-full max-w-[1640px] mx-auto">
           {children}
         </main>
       </div>

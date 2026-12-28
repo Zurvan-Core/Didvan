@@ -1,6 +1,6 @@
 # System Architecture
 
-Didvan compiles the entire web UI and Rust control plane into a single zero-runtime-dependency binary (`didvan-server`), paired with an optional edge-node daemon (`didvan-agent`).
+Didvan compiles the entire web UI and Rust control plane into a single zero-runtime-dependency binary (`didvan` / `didvan-server`), paired with an optional remote edge-node daemon (`didvan-agent` / `didvan-agent`) and the [`Zurvan`](https://github.com/Zurvan-Core/Zurvan) proxy core.
 
 ---
 
@@ -34,9 +34,9 @@ didvan-server (Rust Axum)
 
 ---
 
-## Zurvan Core Build 83 Control Plane Integration
+## `Zurvan` Control Plane Integration
 
-Didvan supervises the local `zurvan` binary and communicates with its built-in REST Control Plane (`http://127.0.0.1:9090`):
+Didvan supervises the local `Zurvan` (`zurvan`) binary (or connects to an external `Zurvan` container when `DIDVAN_EXTERNAL_CORE=1`) over its authenticated REST Control Plane (`http://127.0.0.1:9090`):
 
 - **Zero-Restart User Mutations:** Creating, editing, enabling, disabling, or deleting a user pushes protocol-native credentials directly to `POST /api/v1/users` and `DELETE /api/v1/users/{id}` across all bound inbounds without restarting Zurvan.
 - **Inbound & Certificate Sync:** Creating, editing, toggling, or deleting an inbound synthesizes a canonical `zurvan.toml`, validates it with `zurvan check`, atomically writes `/etc/zurvan/config.toml`, records a snapshot in `config_revisions`, and rebinds listeners cleanly.

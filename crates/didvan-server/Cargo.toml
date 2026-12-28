@@ -1,9 +1,13 @@
 [package]
 name = "didvan-server"
+default-run = "didvan-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+documentation.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
@@ -27,7 +31,7 @@ hmac.workspace = true
 mime_guess.workspace = true
 rand.workspace = true
 rcgen.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart", "stream"] }
 rust-embed.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -39,11 +43,15 @@ sysinfo.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+toml.workspace = true
+sqlx.workspace = true
+serde_yaml = "0.9"
 x25519-dalek.workspace = true
 
 [dev-dependencies]

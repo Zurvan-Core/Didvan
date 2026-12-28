@@ -12,7 +12,8 @@ use crate::auth::AuthContext;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-const REPO_RAW_BASE: &str = "https://raw.githubusercontent.com/Chocolate4U/Iran-v2ray-rules/release";
+const REPO_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/Chocolate4U/Iran-v2ray-rules/release";
 
 #[derive(Debug, Serialize)]
 pub struct SmartRuleSetInfo {
@@ -69,14 +70,23 @@ fn normalize_v2ray_rules(raw: &str) -> (String, i64) {
     let mut out = Vec::new();
     for line in raw.lines() {
         let s = line.trim();
-        if s.is_empty() || s.starts_with('#') || s.starts_with("regexp:") || s.starts_with("keyword:") {
+        if s.is_empty()
+            || s.starts_with('#')
+            || s.starts_with("regexp:")
+            || s.starts_with("keyword:")
+        {
             continue;
         }
         let val = if let Some(rest) = s.strip_prefix("full:") {
             rest.trim().to_owned()
         } else if let Some(rest) = s.strip_prefix("domain:") {
             format!(".{}", rest.trim().trim_start_matches('.'))
-        } else if s.contains('/') && s.split('/').next().and_then(|ip| ip.parse::<IpAddr>().ok()).is_some() {
+        } else if s.contains('/')
+            && s.split('/')
+                .next()
+                .and_then(|ip| ip.parse::<IpAddr>().ok())
+                .is_some()
+        {
             s.to_owned()
         } else if s.parse::<IpAddr>().is_ok() {
             s.to_owned()
@@ -142,7 +152,12 @@ async fn build_status(state: &AppState) -> Result<SmartRoutingStatus, ApiError> 
     let rsets = state.db.list_rule_sets().await?;
     let rules = state.db.list_routing_rules().await?;
 
-    let tags = ["iran-ads", "iran-security", "iran-ir-domains", "iran-ir-ips"];
+    let tags = [
+        "iran-ads",
+        "iran-security",
+        "iran-ir-domains",
+        "iran-ir-ips",
+    ];
     let mut rule_sets = Vec::new();
     for t in tags {
         if let Some(rs) = rsets.iter().find(|r| r.tag == t) {
@@ -251,7 +266,8 @@ pub async fn update_smart_iran_routing(
             .map_err(|e| ApiError::Internal(format!("HTTP client error: {e}")))?;
 
         for (tag, files, _, _, _) in specs {
-            let (zrs_path, count) = download_and_compile_set(&state, &client, &dir, tag, files).await?;
+            let (zrs_path, count) =
+                download_and_compile_set(&state, &client, &dir, tag, files).await?;
             state
                 .db
                 .upsert_smart_rule_set(tag, &zrs_path, count, &now_str)
@@ -277,7 +293,12 @@ pub async fn update_smart_iran_routing(
     }
 
     // Re-synthesize and reload Zurvan Core
-    let _ = crate::sync::auto_sync_zurvan(&state, Some(auth.admin.id), "Update smart Iran routing rules").await;
+    crate::sync::auto_sync_zurvan(
+        &state,
+        Some(auth.admin.id),
+        "Update smart Iran routing rules",
+    )
+    .await?;
 
     Ok(Json(build_status(&state).await?))
 }

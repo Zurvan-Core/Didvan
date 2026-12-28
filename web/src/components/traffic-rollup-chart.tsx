@@ -8,18 +8,24 @@ import { formatBytes } from "@/lib/utils";
 
 echarts.use([BarChart, GridComponent, TooltipComponent, CanvasRenderer]);
 
-function formatBucketAxisLabel(ts: string): string {
+function formatBucketAxisLabel(ts: string, granularity: "hour" | "day"): string {
   const date = new Date(ts);
   if (Number.isNaN(date.getTime())) {
-    return ts.slice(11, 16) || ts;
+    return granularity === "day" ? ts.slice(5, 10) || ts : ts.slice(11, 16) || ts;
+  }
+  if (granularity === "day") {
+    return date.toLocaleDateString([], { month: "short", day: "numeric" });
   }
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
-function formatBucketTooltipLabel(ts: string): string {
+function formatBucketTooltipLabel(ts: string, granularity: "hour" | "day"): string {
   const date = new Date(ts);
   if (Number.isNaN(date.getTime())) {
     return ts;
+  }
+  if (granularity === "day") {
+    return date.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
   }
   return date.toLocaleString([], {
     month: "short",
@@ -33,9 +39,11 @@ function formatBucketTooltipLabel(ts: string): string {
 export function TrafficRollupChart({
   points,
   height = 176,
+  granularity = "hour",
 }: {
   points: TrafficRollupPoint[];
   height?: number;
+  granularity?: "hour" | "day";
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
@@ -67,7 +75,7 @@ export function TrafficRollupChart({
       typeof window !== "undefined" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-    const labels = points.map((p) => formatBucketAxisLabel(p.bucket_ts));
+    const labels = points.map((p) => formatBucketAxisLabel(p.bucket_ts, granularity));
     const downData = points.map((p) => ({
       value: p.bytes_down,
       itemStyle: {
@@ -114,7 +122,7 @@ export function TrafficRollupChart({
             if (!pt) return "";
             const total = pt.bytes_down + pt.bytes_up;
             return [
-              `<div style="font-family:Geist,sans-serif;font-weight:600;margin-bottom:6px;color:#FDFDFD">${formatBucketTooltipLabel(pt.bucket_ts)}</div>`,
+              `<div style="font-family:Geist,sans-serif;font-weight:600;margin-bottom:6px;color:#FDFDFD">${formatBucketTooltipLabel(pt.bucket_ts, granularity)}</div>`,
               `<div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px"><span style="color:#6E6E6E"><span style="display:inline-block;width:7px;height:7px;border-radius:2px;background:#007BB5;margin-right:6px"></span>Download</span><span>${formatBytes(pt.bytes_down)}</span></div>`,
               `<div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:4px"><span style="color:#6E6E6E"><span style="display:inline-block;width:7px;height:7px;border-radius:2px;background:#6E6E6E;margin-right:6px"></span>Upload</span><span>${formatBytes(pt.bytes_up)}</span></div>`,
               `<div style="display:flex;justify-content:space-between;gap:16px;padding-top:4px;border-top:1px solid rgba(110,110,110,0.25);font-weight:600"><span style="color:#FDFDFD">Total</span><span style="color:#007BB5">${formatBytes(total)}</span></div>`,
@@ -194,7 +202,7 @@ export function TrafficRollupChart({
       },
       true,
     );
-  }, [points]);
+  }, [points, granularity]);
 
   return <div ref={containerRef} className="w-full" style={{ height }} />;
 }
