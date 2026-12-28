@@ -69,13 +69,13 @@ export function Quality({id,revision,data,eligible,refresh}:{id:string;revision:
  </section>
 }
 
-export function ReleasesPanel({nodes,releases,installer,refresh}:{nodes:Host[];releases:Releases;installer:string}&Refresh){
+export function ReleasesPanel({nodes,releases,stageCommand,refresh}:{nodes:Host[];releases:Releases;stageCommand:string}&Refresh){
  const bi=useBi()
  const labels:Record<string,string>={pending:bi("در صف","Pending"),applied:bi("اعمال شد","Applied"),restored:bi("بازگردانی شد","Restored"),failed:bi("ناموفق","Failed"),expired:bi("منقضی شد","Expired")}
  return <div className="space-y-3 border-t border-[#6E6E6E]/30 pt-4">
   <strong>{bi("ارتقا و بازگشت عامل","Agent Upgrade And Rollback")}</strong>
   <p>{bi("روی لینوکس با systemd، یک بار دستور آماده‌سازی را روی نود دارای کنترلر ۰٫۶ اجرا کنید. دیدوان فقط بین فایل‌های موجود همان نود انتخاب می‌کند. تغییر نسخه کنترلر را دوباره راه‌اندازی می‌کند.","Run Staging Once On A Linux Systemd Node With A 0.6 Controller. Didvan Selects Local Files Only. Switching Restarts The Controller.")}</p>
-  <CopyableField label={bi("آماده‌سازی بدون تغییر نسخه","Stage Without Switching")} value={installer+" -s -- --stage"}/>
+  <CopyableField label={bi("آماده‌سازی بدون تغییر نسخه","Stage Without Switching")} value={stageCommand}/>
   {nodes.map(node=>{
     const slot=releases[node.id]
     const target=slot?.current===slot?.latest?slot?.previous:slot?.latest

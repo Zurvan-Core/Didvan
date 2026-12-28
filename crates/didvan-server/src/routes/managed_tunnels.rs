@@ -326,8 +326,12 @@ pub async fn list(
     let tunnels = load(&state, None).await?;
     let insights = quality::summary(&state, &tunnels, &peers).await?;
     let releases = quality::slots(&state).await?;
+    let installer_sha256 = state
+        .tunnel_installer
+        .as_ref()
+        .map(|kit| kit.digest.as_str());
     Ok(Json(
-        json!({"insights":insights,"releases":releases,"peers":peers,"cli":cli,"tunnels":tunnels,"checks":readings,"now":Utc::now().timestamp()}),
+        json!({"installer_sha256":installer_sha256,"insights":insights,"releases":releases,"peers":peers,"cli":cli,"tunnels":tunnels,"checks":readings,"now":Utc::now().timestamp()}),
     ))
 }
 #[derive(Debug, Serialize, Deserialize)]

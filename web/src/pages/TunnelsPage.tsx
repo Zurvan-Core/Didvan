@@ -1,3 +1,4 @@
+import { tunnelInstaller } from "@/lib/tunnel-installer";
 import {Quality,Flags,ImportPanel,ReleasesPanel,type Insight,type Releases} from "./TunnelTools";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -80,6 +81,7 @@ type Report = {
   fds?: number;
 };
 type Fleet = {
+  installer_sha256?: string | null;
   insights?:Record<string,Insight>;
   releases?:Releases;
   cli?: string[];
@@ -170,8 +172,7 @@ export function TunnelsPage() {
   const [draft, setDraft] = useState<Tunnel | null>(null);
   const [importing, setImporting] = useState(false);
   const [install, setInstall] = useState(false);
-  const panelURL = (location.origin + getBasePath()).replaceAll("'", "%27");
-  const installer = "sudo bash ./tht-install.sh";
+  const installer = tunnelInstaller(location.origin + getBasePath(), fleet.data?.installer_sha256);
   const [setup, setSetup] = useState<Tunnel | null>(null);
   const [inspect, setInspect] = useState<string | null>(null);
   const [scope, setScope] = useState("all");
@@ -943,21 +944,22 @@ export function TunnelsPage() {
       >
         <div className="space-y-5 text-sm leading-6">
           <p>
-            {bi(
-              "نصاب تأییدشدهٔ tht-install.sh را در پوشهٔ فعلی قرار دهید. هر دو سرور را در بخش نودها ثبت کنید. دستور زیر را روی هر سرور اجرا کنید و کلید همان نود را در ورودی مخفی وارد کنید. برای هر نود یک عامل کافی است.",
-              "Place The Verified tht-install.sh In The Current Directory. Register Both Servers In Nodes. Run This Command On Each Server And Paste Its Own Node Key At The Hidden Prompt. Use One Agent Per Node.",
-            )}
+            {installer.hosted
+              ? bi("نصاب از همین پنل دریافت می‌شود و پیش از اجرا بررسی می‌شود.", "The command downloads the installer from this panel and checks its SHA-256 before running it.")
+              : bi("نصاب تأییدشدهٔ tht-install.sh را در پوشهٔ فعلی قرار دهید.", "Place the verified tht-install.sh file in the current directory.")}
+            {" "}
+            {bi("هر دو سرور را در بخش نودها ثبت کنید. دستور را روی هر سرور اجرا کنید و کلید همان نود را در ورودی مخفی وارد کنید.", "Register both servers in Nodes. Run the command on each server and enter its own node key at the hidden prompt.")}
           </p>
           <CopyableField
             label={bi(
               "نصب و اتصال به همین پنل",
               "Install And Connect To This Panel",
             )}
-            value={installer + " --managed-updates panel --url '" + panelURL + "'"}
+            value={installer.enroll}
           />
           <CopyableField
             label={bi("نصب مستقل", "Standalone Installation")}
-            value={installer}
+            value={installer.standalone}
           />
           <CopyableField
             label={bi("ساخت لینک روی سرور اول", "Create Link On First Server")}
@@ -977,7 +979,7 @@ export function TunnelsPage() {
             label={bi("انتقال پورت‌ها", "Migrate Ports")}
             value="sudo tht addtunnel --migrate"
           />
-          <ReleasesPanel nodes={remote} releases={fleet.data?.releases??{}} installer={installer} refresh={fleet.refetch}/>
+          <ReleasesPanel nodes={remote} releases={fleet.data?.releases??{}} stageCommand={installer.stage} refresh={fleet.refetch}/>
         </div>
       </EditorDrawer>
       <EditorDrawer

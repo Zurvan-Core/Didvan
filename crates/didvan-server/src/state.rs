@@ -105,6 +105,7 @@ impl Lease {
 
 #[derive(Debug, Clone)]
 pub struct AppState {
+    pub(crate) tunnel_installer: Option<crate::assets::TunnelInstaller>,
     pub legacy_links: Option<Arc<crate::routes::legacy::LegacyLinks>>,
     pub started: Instant,
     pub recovery_probe: Arc<std::sync::Mutex<Option<Uuid>>>,
@@ -140,6 +141,7 @@ impl AppState {
     ) -> Self {
         Self {
             legacy_links: None,
+            tunnel_installer: None,
             started: Instant::now(),
             last_exit: Arc::default(),
             recovery_probe: Arc::default(),

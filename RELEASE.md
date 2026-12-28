@@ -6,7 +6,7 @@ The release includes tunnel management, migration previews, legacy subscription 
 
 ### Upgrade boundaries
 
-Migrations 0001–0010 retain the original Didvan checksums. Existing smart tunnels remain under `/api/v1/tunnels`. Managed tunnels use `/api/v1/managed-tunnels` and require a compatible external tht agent. Obtain and verify its installer separately. Migration numbers from independently developed databases can conflict. Never edit SQLx checksums or open such databases in place.
+Migrations 0001–0010 retain the original Didvan checksums. Existing smart tunnels remain under `/api/v1/tunnels`. Managed tunnels use `/api/v1/managed-tunnels` and require a compatible external tht agent. Use a verified local installer or [serve it from the panel](docs/configuration-env.md#optional-tunnel-installer). Migration numbers from independently developed databases can conflict. Never edit SQLx checksums or open such databases in place.
 
 Stage the upgrade offline with a copy of the database. Stop legacy agents before switching accounting to `/agent/traffic/snapshot`. Rotate node credentials and confirm node-specific leases before admitting traffic. The old SSH bootstrap, single-binary switch and temporary IP-ban policy endpoints are outside this build. Use paired artifacts, explicit enrollment and the per-user connection limit. Keep the old binaries and a consistent pre-upgrade backup for rollback.
 

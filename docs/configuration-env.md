@@ -64,3 +64,12 @@ See [setup and restore](roadmap/00-backup-recovery.md) and [example configuratio
 | `/etc/zurvan/config.toml` | Canonical Zurvan Core configuration synthesized by Didvan |
 | `/var/lib/didvan/didvan.db` | SQLite WAL database |
 | `/etc/systemd/system/didvan.service` | Systemd unit file |
+
+## Optional tunnel installer
+
+The Tunnels page can serve an operator-provided Linux installer from the panel. Installers are public to clients that can reach the panel path. Never include a node key, password or site-specific configuration in this file.
+
+1. Obtain the compatible standalone tht installer and verify it against an independently trusted SHA-256 digest. For containers, mount it read-only in the panel service.
+2. Set `DIDVAN_TUNNEL_INSTALLER` to the absolute path visible to the server and `DIDVAN_TUNNEL_INSTALLER_SHA256` to the 64 lowercase hex characters of that digest. Restart the panel after each change.
+3. The server holds a verified copy in memory for the lifetime of the process. It rejects missing, empty, nonregular, oversized (over 32 MiB) or mismatched files. The download URL is `<panel-path>/tht-install.sh`. Without a valid installer it returns 404.
+4. Over HTTPS the panel provides copyable commands for standalone installation, enrollment and staging. Each verifies the download before running the installer. With HTTP or no configured download the commands use a verified local `./tht-install.sh`. Staging passes `--stage` directly and leaves the active version in place.

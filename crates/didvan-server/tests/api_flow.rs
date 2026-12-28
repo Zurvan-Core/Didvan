@@ -2537,3 +2537,31 @@ async fn existing_and_managed_routes_have_separate_contracts()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn installer_download_is_scoped_and_pinned() -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    let (_, mut state) = test_app_with_state().await;
+    state.panel_path = "/control".into();
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("installer");
+    let payload = b"fixture only";
+    let digest = format!("{:x}", Sha256::digest(payload));
+    std::fs::write(&file, payload)?;
+    let get = |path| Request::get(path).body(Body::empty());
+    let path = "/control/tht-install.sh";
+    assert!(state.load_tunnel_installer(&file, &"0".repeat(64)).is_err());
+    let missing = build_router(state.clone()).oneshot(get(path)?).await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    state.load_tunnel_installer(&file, &digest)?;
+    std::fs::write(&file, b"changed")?;
+    let app = build_router(state);
+    let response = app.clone().oneshot(get("/tht-install.sh")?).await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = app.oneshot(get(path)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let received = axum::body::to_bytes(response.into_body(), 1024).await?;
+    assert_eq!(received.as_ref(), payload);
+    Ok(())
+}

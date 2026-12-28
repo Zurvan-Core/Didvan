@@ -9,7 +9,7 @@ use tracing::{info, warn};
 #[command(
     name = "didvan-agent",
     version,
-    about = "Didvan edge node daemon for zurvan"
+    about = "Didvan edge node daemon for Zurvan"
 )]
 struct AgentArgs {
     #[arg(

@@ -20,7 +20,7 @@ use didvan_server::telemetry::{EventBus, spawn_telemetry_tasks};
 #[command(
     name = "didvan-server",
     version,
-    about = "Didvan proxy management panel for zurvan"
+    about = "Didvan proxy management panel for Zurvan"
 )]
 struct ServerArgs {
     #[arg(long, env = "DIDVAN_LISTEN", default_value = "0.0.0.0:8443")]
@@ -204,6 +204,12 @@ async fn main() {
     )
     .with_listen(args.listen);
 
+    if let Some(path) = std::env::var_os("DIDVAN_TUNNEL_INSTALLER") {
+        let expected = std::env::var("DIDVAN_TUNNEL_INSTALLER_SHA256").unwrap_or_default();
+        if let Err(err) = state.load_tunnel_installer(std::path::Path::new(&path), &expected) {
+            warn!(%err, "tunnel installer download disabled");
+        }
+    }
     configure_recovery(&mut state).await;
     if !didvan_zurvan::external_core() {
         spawn_zurvan_autostart(state.clone());

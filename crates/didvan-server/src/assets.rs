@@ -1,10 +1,51 @@
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use rust_embed::Embed;
 
 use crate::state::AppState;
+
+#[derive(Clone, Debug)]
+pub(crate) struct TunnelInstaller {
+    pub(crate) digest: String,
+    bytes: Bytes,
+}
+
+impl AppState {
+    pub fn load_tunnel_installer(
+        &mut self,
+        path: &std::path::Path,
+        expected: &str,
+    ) -> std::io::Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Error, ErrorKind, Read};
+
+        self.tunnel_installer = None;
+        const MAX_SIZE: u64 = 32 * 1024 * 1024;
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "expected a regular installer file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_SIZE + 1).read_to_end(&mut bytes)?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if bytes.is_empty() || bytes.len() as u64 > MAX_SIZE || digest != expected {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid tunnel installer size or digest",
+            ));
+        }
+        self.tunnel_installer = Some(TunnelInstaller {
+            digest,
+            bytes: bytes.into(),
+        });
+        Ok(())
+    }
+}
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -36,6 +77,20 @@ pub async fn serve_spa(State(state): State<AppState>, uri: Uri) -> impl IntoResp
     } else {
         stripped
     };
+
+    if candidate == "tht-install.sh" {
+        return match state.tunnel_installer {
+            Some(installer) => (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                installer.bytes,
+            )
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
 
     if let Some(file) = FrontendAssets::get(candidate) {
         if candidate == "index.html" {
