@@ -447,6 +447,9 @@ impl Default for UpsertInboundRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UserInboundBinding {
+    #[serde(skip)]
+    #[ts(skip)]
+    pub worker: bool,
     pub user_id: Uuid,
     pub inbound_id: Uuid,
     pub credential_kind: String,
@@ -490,6 +493,8 @@ pub struct InboundPreviewResponse {
 pub struct OutboundRecord {
     pub id: Uuid,
     pub node_id: Uuid,
+    #[serde(default)]
+    pub node_ids: Vec<Uuid>,
     pub tag: String,
     pub protocol: String,
     pub settings_json: String,
@@ -505,6 +510,8 @@ pub struct UpsertOutboundRequest {
     pub protocol: String,
     pub settings_json: String,
     pub is_default: bool,
+    #[serde(default)]
+    pub node_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -556,6 +563,8 @@ pub struct CreateRuleSetRequest {
 pub struct RoutingRuleRecord {
     pub id: Uuid,
     pub node_id: Uuid,
+    #[serde(default)]
+    pub node_ids: Vec<Uuid>,
     pub priority: i32,
     pub name: String,
     pub match_json: String,
@@ -572,6 +581,8 @@ pub struct UpsertRoutingRuleRequest {
     pub match_json: String,
     pub outbound_tag: String,
     pub is_enabled: bool,
+    #[serde(default)]
+    pub node_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -666,6 +677,18 @@ pub struct PublicSubPortalData {
     pub online_nodes: u32,
     pub sub_url: String,
     pub uris: Vec<ShareUriItem>,
+    #[serde(default)]
+    pub profile_title: String,
+    #[serde(default)]
+    pub support_url: String,
+    #[serde(default)]
+    pub profile_web_page_url: String,
+    #[serde(default)]
+    pub announce: String,
+    #[serde(default)]
+    pub device_limit: i32,
+    #[serde(default)]
+    pub registered_devices: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -689,6 +712,8 @@ pub struct UserRecord {
     pub active_connections: u32,
     #[serde(default)]
     pub group_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub note: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -696,9 +721,19 @@ pub struct UserRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct CreateUserRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_pct: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_limit: Option<i64>,
+    pub operation_id: Option<Uuid>,
+    pub lifetime_seconds: Option<i64>,
+    #[serde(default)]
+    pub node_ids: Vec<Uuid>,
+    pub expire_at: Option<DateTime<Utc>>,
+    pub traffic_limit_bytes: Option<u64>,
     pub username: String,
     pub email: Option<String>,
-    pub traffic_limit_gb: u64,
+    pub traffic_limit_gb: Option<u64>,
     pub expire_days: Option<u32>,
     pub on_hold_days: Option<u32>,
     pub ip_limit: i32,
@@ -707,11 +742,18 @@ pub struct CreateUserRequest {
     pub inbound_ids: Vec<Uuid>,
     #[serde(default)]
     pub group_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UpdateUserRequest {
+    pub rate_pct: Option<u16>,
+    pub add_raw_bytes: Option<i64>,
+    pub expire_at: Option<DateTime<Utc>>,
+    pub clear_expiry: Option<bool>,
+    pub traffic_limit_bytes: Option<u64>,
     pub email: Option<String>,
     pub status: Option<String>,
     pub traffic_limit_gb: Option<u64>,
@@ -721,6 +763,8 @@ pub struct UpdateUserRequest {
     pub inbound_ids: Option<Vec<Uuid>>,
     pub group_ids: Option<Vec<Uuid>>,
     pub rotate_token: Option<bool>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -774,9 +818,27 @@ pub struct CreatePasskeyRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
+pub struct Grant {
+    #[serde(default)]
+    pub rates: std::collections::BTreeMap<String, u16>,
+    #[serde(default)]
+    pub raw_limit: Option<i64>,
+    pub account: Uuid,
+    pub epoch: Uuid,
+    pub limit: Option<i64>,
+    pub expires: Option<i64>,
+    pub inbounds: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct AgentSyncResponse {
+    pub previous_lease: Uuid,
+    pub lease_id: Uuid,
     pub config_toml: String,
-    pub config_hash: String,
+    pub ledger: Uuid,
+    pub until: i64,
+    pub grants: std::collections::BTreeMap<String, Grant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -792,6 +854,15 @@ pub struct FirewallApplyResponse {
 pub struct BulkUserActionRequest {
     pub ids: Vec<Uuid>,
     pub action: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub delta_gb: Option<i64>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub delta_days: Option<i32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub group_ids: Option<Vec<Uuid>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -878,6 +949,8 @@ pub struct NodeRecord {
     pub traffic_up_bytes: u64,
     #[serde(default)]
     pub traffic_down_bytes: u64,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -892,11 +965,19 @@ pub struct CreateNodeRequest {
     pub country_code: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AgentHeartbeatRequest {
+    #[serde(default)]
+    pub agent_version: Option<String>,
+    #[serde(default)]
+    pub core_version: Option<String>,
+    #[serde(default)]
+    pub applied_lease: Option<Uuid>,
     pub node_name: String,
     pub active_connections: usize,
     pub cpu_percent: f32,
@@ -918,6 +999,8 @@ pub struct TrafficSummaryResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AgentTrafficDelta {
+    #[serde(default)]
+    pub unsettled: i64,
     pub name: String,
     pub bytes_up: u64,
     pub bytes_down: u64,
@@ -927,6 +1010,19 @@ pub struct AgentTrafficDelta {
 #[ts(export)]
 pub struct AgentTrafficReportRequest {
     pub node_name: String,
+    pub snapshot: TrafficSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TrafficSnapshot {
+    #[serde(default)]
+    pub raw_users: Option<Vec<AgentTrafficDelta>>,
+    #[serde(default)]
+    pub applied_lease: Option<Uuid>,
+    #[serde(default)]
+    pub durable: bool,
+    pub runtime_id: Uuid,
     #[serde(default)]
     pub users: Vec<AgentTrafficDelta>,
     #[serde(default)]
@@ -939,6 +1035,12 @@ pub struct RouteTraceRequest {
     pub domain: Option<String>,
     pub ip: Option<String>,
     pub protocol: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<Uuid>,
+    #[serde(default)]
+    pub inbound: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1035,6 +1137,9 @@ pub struct PanelMigrateResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SystemVersionResponse {
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub panel_uptime_secs: u64,
     pub didvan_version: String,
     pub zurvan_version: String,
     pub rust_edition: String,
@@ -1155,6 +1260,8 @@ pub struct RestoreBackupResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct InboundGroupRecord {
+    #[serde(default)]
+    pub is_disabled: bool,
     pub id: Uuid,
     pub name: String,
     pub description: String,
@@ -1172,6 +1279,7 @@ pub struct InboundGroupRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UpsertInboundGroupRequest {
+    pub is_disabled: Option<bool>,
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -1185,4 +1293,12 @@ pub struct UpsertInboundGroupRequest {
 pub struct SetGroupUsersRequest {
     #[serde(default)]
     pub user_ids: Vec<Uuid>,
+}
+
+impl std::fmt::Debug for AgentSyncResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSyncResponse")
+            .field("until", &self.until)
+            .finish_non_exhaustive()
+    }
 }

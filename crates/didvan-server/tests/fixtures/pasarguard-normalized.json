@@ -1,0 +1,75 @@
+{
+  "source_panel": "PasarGuard",
+  "schema_version": "5.6.0",
+  "engine": "SQLite",
+  "admins": [
+    {
+      "id": 7,
+      "username": "oldowner"
+    }
+  ],
+  "nodes": [
+    {
+      "id": 4,
+      "name": "oldnode",
+      "address": "node.invalid",
+      "port": 443,
+      "api_port": 62051
+    }
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "name": "group1",
+      "is_disabled": false
+    },
+    {
+      "id": 2,
+      "name": "disabled",
+      "is_disabled": true
+    }
+  ],
+  "users_groups_association": [
+    {
+      "user_id": 1,
+      "groups_id": 1
+    },
+    {
+      "user_id": 2,
+      "groups_id": 2
+    }
+  ],
+  "users": [
+    {
+      "id": 1,
+      "username": "offline",
+      "admin_id": 7,
+      "status": "disabled",
+      "used_traffic": 700,
+      "data_limit": 1000,
+      "expire": null,
+      "data_limit_reset_strategy": "no_reset",
+      "sub_revoked_at": null,
+      "proxy_settings": {}
+    },
+    {
+      "id": 2,
+      "username": "other",
+      "admin_id": 7,
+      "status": "limited",
+      "used_traffic": 1000,
+      "data_limit": 1000,
+      "expire": null,
+      "data_limit_reset_strategy": "month",
+      "created_at": "2026-01-01T00:00:00Z",
+      "sub_revoked_at": null,
+      "proxy_settings": {}
+    }
+  ],
+  "user_usage_logs": [
+    {
+      "user_id": 2,
+      "reset_at": "2026-12-10T00:00:00Z"
+    }
+  ]
+}

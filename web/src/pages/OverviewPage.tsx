@@ -1,99 +1,62 @@
+import { RouteHealth } from "@/components/route-health";
 import NumberFlow from "@number-flow/react";
 import { useQuery } from "@tanstack/react-query";
-import { Activity, ArrowDownUp, Check, Cpu, ExternalLink, GitBranch,
-  HardDrive, Network, Play, RefreshCw, RotateCcw, Square, X } from "lucide-react";
+import { Activity, ArrowDownUp, Cpu, HardDrive, Network, Play, RefreshCw, Square } from "lucide-react";
 import { motion } from "motion/react";
-import { useState } from "react";
-import { toast } from "sonner";
+import type { useCoreActions } from "@/components/core-actions";
 import { Sparkline } from "@/components/sparkline";
 import { TrafficRollupChart } from "@/components/traffic-rollup-chart";
 import { Badge, Button, Card, InlineAlert } from "@/components/ui/primitives";
-import { api, opsApi, type HostMetricsSnapshot, type ZurvanMetricsSnapshot , systemApi } from "@/lib/api";
+import { api, proxyApi, opsApi, type HostMetricsSnapshot, type ZurvanMetricsSnapshot } from "@/lib/api";
 import { STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
 import { useI18n } from "@/lib/i18n";
 import { formatBytes, formatRate, formatUptime } from "@/lib/utils";
 
 export function OverviewPage({
+  core,
   latestHost,
   hostHistory,
   zurvanMetrics,
+  onNavigate,
 }: {
+  core: ReturnType<typeof useCoreActions>;
   latestHost: HostMetricsSnapshot | null;
   hostHistory: HostMetricsSnapshot[];
   zurvanMetrics: ZurvanMetricsSnapshot | null;
+  onNavigate?: (path: string) => void;
 }) {
-  const { t } = useI18n();
-  const { locale } = useI18n();
-  const isFa = locale === "fa";
-  const {
-    data: versionInfo,
-    refetch: refetchVersions,
-    isFetching: checkingReleases,
-  } = useQuery({
-    queryKey: ["zurvan-releases"],
-    queryFn: () => systemApi.zurvanReleases(false),
-    staleTime: 25 * 1000,
-    refetchInterval: 30_000,
-  });
-  const [coreModalOpen, setCoreModalOpen] = useState(false);
-  const [switchingTag, setSwitchingTag] = useState<string | null>(null);
-  const [refreshingReleases, setRefreshingReleases] = useState(false);
-
-  const handleRefreshReleases = async () => {
-    setRefreshingReleases(true);
-    try {
-      await systemApi.zurvanReleases(true);
-      await refetchVersions();
-      toast.success(isFa ? "لیست نسخه‌ها از گیت‌هاب بروز شد" : "Releases synced from GitHub");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to sync GitHub releases");
-    } finally {
-      setRefreshingReleases(false);
-    }
-  };
-
-  const handleSwitchCore = async (targetTag: string) => {
-    if (!targetTag || switchingTag) return;
-    const rel = versionInfo?.releases.find((r) => r.tag === targetTag);
-    setSwitchingTag(targetTag);
-    try {
-      const res = await systemApi.zurvanSwitch(targetTag, rel?.download_url || undefined);
-      toast.success(res.message);
-      void refetchVersions();
-      void refetch();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to switch Zurvan Core version");
-    } finally {
-      setSwitchingTag(null);
-    }
-  };
-
-  const installedCoreMatch = (versionInfo?.core_version ?? "").match(/v?(\d+\.\d+(?:\.\d+)?)/i);
-  const installedCoreTag = installedCoreMatch ? `v${installedCoreMatch[1]}` : "";
-  const shortCoreLabel = installedCoreTag
-    ? (isFa ? `هسته ${installedCoreTag}` : `Core ${installedCoreTag}`)
-    : (isFa ? "هسته" : "Core");
-  const [actionError, setActionError] = useState<string | null>(null);
+  const { t,locale } = useI18n();
+  const fa=locale==="fa";
+  const auth=useQuery({queryKey:["auth-status"],queryFn:api.authStatus});
+  const admin=["admin","super_admin"].includes(auth.data?.admin?.role??"");
+  const nodes=useQuery({queryKey:["nodes"],queryFn:opsApi.listNodes,enabled:admin,refetchInterval:admin?15000:false});
+  const inputs=useQuery({queryKey:["inbounds"],queryFn:proxyApi.listInbounds,enabled:admin});
+  const groups=useQuery({queryKey:["inbound-groups"],queryFn:proxyApi.listInboundGroups,enabled:admin});
+  const { status } = core;
   const { data: trafficSummary } = useQuery({
     queryKey: ["traffic-summary"],
     queryFn: opsApi.trafficSummary,
     refetchInterval: 10_000,
   });
-  const { data: status, refetch } = useQuery({
-    queryKey: ["zurvan-status"],
-    queryFn: api.zurvanStatus,
-    refetchInterval: 5000,
-  });
-
   const { data: rollups } = useQuery({
     queryKey: ["traffic-rollups-hourly"],
     queryFn: () => opsApi.trafficRollups("user", "hourly", 24),
     refetchInterval: 30000,
   });
 
+  const metrics=[
+    {label:fa?"نودهای آنلاین":"Online Nodes",href:"nodes",count:nodes.data?.filter(n=>n.status==="online").length,total:nodes.data?.length,icon:Network},
+    {label:fa?"اینباندهای فعال":"Enabled Inbounds",href:"inbounds",count:inputs.data?.filter(i=>i.is_enabled).length,total:inputs.data?.length,icon:ArrowDownUp},
+    {label:fa?"گروه‌های فعال":"Enabled Groups",href:"groups",count:groups.data?.filter(g=>!g.is_disabled).length,total:groups.data?.length,icon:Activity},
+    {label:fa?"کاربران آنلاین":"Online Clients",href:"users",count:trafficSummary?.online_users,total:undefined,icon:Cpu}
+  ];
   const rollupPoints = rollups ?? [];
   const rollupDownTotal = rollupPoints.reduce((acc, p) => acc + p.bytes_down, 0);
   const rollupUpTotal = rollupPoints.reduce((acc, p) => acc + p.bytes_up, 0);
+  const peak = rollupPoints.reduce<(typeof rollupPoints)[number] | undefined>(
+    (best, point) => !best || point.bytes_down + point.bytes_up > best.bytes_down + best.bytes_up ? point : best,
+    undefined,
+  );
   const rollupTotal = rollupDownTotal + rollupUpTotal;
 
   const memPct =
@@ -107,28 +70,12 @@ export function OverviewPage({
   const cpuSeries = hostHistory.map((h) => h.cpu_usage_percent);
   const netSeries = hostHistory.map((h) => h.net_rx_bytes_per_sec + h.net_tx_bytes_per_sec);
 
-  const runAction = async (label: string, fn: () => Promise<unknown>) => {
-    setActionError(null);
-    try {
-      await fn();
-      toast.success(label);
-      void refetch();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : t("Action failed");
-      setActionError(msg);
-      toast.error(msg);
-    }
-  };
-
   const stateTone =
     status?.supervisor_state === "running"
       ? "blue"
       : status?.supervisor_state === "crashed" || status?.supervisor_state === "not_installed"
         ? "orange"
         : "grey";
-
-  const isCoreRunning =
-    status?.supervisor_state === "running" || status?.supervisor_state === "starting";
 
   return (
     <motion.div
@@ -145,63 +92,61 @@ export function OverviewPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <a
-            href="https://github.com/Zurvan-Core/Didvan"
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#6E6E6E]/30 bg-[#161616] px-2.5 text-xs font-mono text-[#FDFDFD]/85 hover:border-[#007BB5]/60 hover:text-[#FDFDFD] transition-colors"
-            title={isFa ? "نسخه پنل Didvan" : "Didvan Panel Version"}
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!core.canStart}
+            onClick={() => core.request("start")}
           >
-            <GitBranch className="h-3.5 w-3.5 text-[#007BB5]" strokeWidth={1.75} />
-            <span>{isFa ? `پنل v${versionInfo?.panel_version ?? "0.1.0"}` : `Panel v${versionInfo?.panel_version ?? "0.1.0"}`}</span>
-          </a>
-          <button
-            type="button"
-            onClick={() => setCoreModalOpen(true)}
-            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-mono transition-colors cursor-pointer ${
-              versionInfo?.update_available
-                ? "border-[#F08700]/60 bg-[#F08700]/10 text-[#FDFDFD] hover:bg-[#F08700]/20"
-                : "border-[#6E6E6E]/30 bg-[#161616] text-[#FDFDFD]/85 hover:border-[#007BB5]/60 hover:text-[#FDFDFD]"
-            }`}
-            title={isFa ? "مدیریت و تغییر نسخه هسته زروان" : "Manage Zurvan Core versions"}
-          >
-            <Cpu
-              className={`h-3.5 w-3.5 ${versionInfo?.update_available ? "text-[#F08700]" : "text-[#007BB5]"}`}
-              strokeWidth={1.75}
-            />
-            <span>{shortCoreLabel}</span>
-            {versionInfo?.update_available && (
-              <span className="h-2 w-2 rounded-full bg-[#F08700]" />
-            )}
-          </button>
+            <Play className="h-3.5 w-3.5" strokeWidth={1.75} /> {t("overview.startCore")}
+          </Button>
           <Button
             size="sm"
             variant="secondary"
-            onClick={() => runAction("Zurvan Core restarted", api.zurvanRestart)}
+            disabled={!core.canInterrupt}
+            onClick={() => core.request("restart")}
           >
             <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} /> {t("overview.restart")}
           </Button>
-          {isCoreRunning ? (
-            <Button
-              size="sm"
-              variant="danger"
-              onClick={() => runAction("Zurvan Core stopped", api.zurvanStop)}
-            >
-              <Square className="h-3.5 w-3.5" strokeWidth={1.75} /> {t("overview.stop")}
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() => runAction("Zurvan Core started", api.zurvanStart)}
-            >
-              <Play className="h-3.5 w-3.5" strokeWidth={1.75} /> {t("overview.startCore")}
-            </Button>
-          )}
+          <Button
+            size="sm"
+            variant="danger"
+            disabled={!core.canInterrupt}
+            onClick={() => core.request("stop")}
+          >
+            <Square className="h-3.5 w-3.5" strokeWidth={1.75} /> {t("overview.stop")}
+          </Button>
         </div>
       </motion.div>
 
-      <InlineAlert message={actionError ?? status?.last_error ?? null} onDismiss={() => setActionError(null)} />
+      {admin && (
+        <motion.div variants={STAGGER_ITEM} className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+          {metrics.map((m) => (
+            <button
+              type="button"
+              key={m.href}
+              onClick={() => onNavigate?.(`/${m.href}`)}
+              className="text-start border-0 bg-transparent p-0 cursor-pointer"
+            >
+              <Card className="p-4 hover-lift space-y-3 h-full">
+                <div className="flex items-center justify-between gap-2 text-xs text-[#FDFDFD]/75">
+                  <span className="font-medium">{m.label}</span>
+                  <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#161616] text-[#007BB5]">
+                    <m.icon size={15} strokeWidth={1.8} />
+                  </div>
+                </div>
+                <div dir="ltr" className="font-mono text-2xl font-semibold tabular-nums text-[#FDFDFD]">
+                  {m.count ?? "—"}
+                  {m.total !== undefined && (
+                    <span className="text-sm font-normal text-[#FDFDFD]/55"> / {m.total}</span>
+                  )}
+                </div>
+              </Card>
+            </button>
+          ))}
+        </motion.div>
+      )}
+      <InlineAlert message={status?.last_error ?? null} />
 
       <motion.div variants={STAGGER_ITEM} className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <Card className="lg:col-span-5 p-5 flex flex-col justify-between gap-4 hover-lift">
@@ -222,13 +167,13 @@ export function OverviewPage({
             </div>
             <div>
               <div className="text-xs text-[#6E6E6E]">{t("overview.onlineClients")}</div>
-              <div className="text-2xl font-semibold font-mono tabular-nums text-emerald-400 mt-1">
+              <div className="text-2xl font-semibold font-mono tabular-nums text-[#007BB5] mt-1">
                 <NumberFlow value={trafficSummary?.online_users ?? 0} />
               </div>
             </div>
             <div>
               <div className="text-xs text-[#6E6E6E]">{t("overview.configGeneration")}</div>
-              <div className="text-2xl font-semibold font-mono tabular-nums text-[#007BB5] mt-1">
+              <div dir="ltr" className="text-2xl font-semibold font-mono tabular-nums text-[#007BB5] mt-1 w-fit">
                 #<NumberFlow value={generation} />
               </div>
             </div>
@@ -236,9 +181,9 @@ export function OverviewPage({
           {trafficSummary && (
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
               <span className="text-[#FDFDFD]/90">
-                {t("overview.totalTraffic")}: <strong>{formatBytes(trafficSummary.total_bytes)}</strong>
+                {t("overview.totalTraffic")}: <strong dir="ltr" className="inline-block">{formatBytes(trafficSummary.total_bytes)}</strong>
               </span>
-              <span className="flex items-center gap-3">
+              <span dir="ltr" className="flex items-center gap-3">
                 <span className="text-[#007BB5]">↓ {formatBytes(trafficSummary.total_down_bytes)}</span>
                 <span className="text-[#F08700]">↑ {formatBytes(trafficSummary.total_up_bytes)}</span>
               </span>
@@ -269,8 +214,6 @@ export function OverviewPage({
             <span>TX {latestHost ? formatRate(latestHost.net_tx_bytes_per_sec) : "0 B/s"}</span>
             <span>{t("overview.openDescriptors")}: {latestHost?.open_fds ?? 0}</span>
             <span>{t("overview.hostUptime")}: {latestHost ? formatUptime(latestHost.uptime_secs) : "--"}</span>
-            <span>{isFa ? "آپتایم پنل" : "Panel uptime"}: {versionInfo?.panel_uptime_secs != null ? formatUptime(versionInfo.panel_uptime_secs) : "--"}</span>
-            <span>{isFa ? "آپتایم هسته" : "Core uptime"}: {status?.health?.uptime_secs != null ? formatUptime(status.health.uptime_secs) : "--"}</span>
           </div>
         </Card>
       </motion.div>
@@ -365,6 +308,7 @@ export function OverviewPage({
         </Card>
       </motion.div>
 
+      {admin && <motion.div variants={STAGGER_ITEM}><RouteHealth status={status} owner={auth.data?.admin?.role==="super_admin"}/></motion.div>}
       <motion.div variants={STAGGER_ITEM}>
         <Card className="p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -388,169 +332,18 @@ export function OverviewPage({
               </Badge>
             </div>
           </div>
+          {peak && rollupTotal > 0 && (
+            <p className="text-xs text-[#FDFDFD]/80">
+              {fa ? "ساعت اوج مصرف" : "Peak Traffic Hour"} · {new Date(peak.bucket_ts).toLocaleString(fa ? "fa-IR" : "en", {weekday:"short",hour:"2-digit",minute:"2-digit"})} · {formatBytes(peak.bytes_up + peak.bytes_down)}
+            </p>
+          )}
           {rollupPoints.length === 0 ? (
-            <div className="flex h-36 items-center justify-center rounded-lg bg-[#161616] border border-[#6E6E6E]/20 text-xs text-[#6E6E6E]">{t("Hourly traffic buckets will appear here as users transfer data through Zurvan Core.")}</div>
+            <div className="flex h-36 items-center justify-center rounded-lg bg-[#161616] border border-[#6E6E6E]/20 text-xs text-[#6E6E6E]">{t("Hourly traffic buckets will appear here as users transfer data through Zurvan.")}</div>
           ) : (
             <TrafficRollupChart points={rollupPoints} height={184} />
           )}
         </Card>
       </motion.div>
-
-      {coreModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-          onClick={() => {
-            if (!switchingTag) setCoreModalOpen(false);
-          }}
-        >
-          <div
-            className="w-full max-w-lg rounded-xl border border-[#6E6E6E]/35 bg-[#1D1D1D] p-5 space-y-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <Cpu className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
-                  <h3 className="text-sm font-semibold text-[#FDFDFD]">
-                    {isFa ? "نسخه‌های هسته زروان" : "Zurvan Core Versions"}
-                  </h3>
-                  {versionInfo?.update_available && versionInfo.latest_tag && (
-                    <Badge tone="orange" className="font-mono">
-                      {isFa ? `جدید: ${versionInfo.latest_tag}` : `New: ${versionInfo.latest_tag}`}
-                    </Badge>
-                  )}
-                </div>
-                <p className="text-xs font-mono text-[#6E6E6E]">
-                  {isFa ? "نسخه فعلی:" : "Installed:"} {versionInfo?.core_version ?? "..."}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={Boolean(switchingTag)}
-                onClick={() => setCoreModalOpen(false)}
-                className="rounded-lg p-1 text-[#6E6E6E] hover:text-[#FDFDFD] cursor-pointer disabled:opacity-40"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#6E6E6E]/20">
-              <a
-                href={versionInfo?.repo_url ?? "https://github.com/Zurvan-Core/Zurvan"}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 text-xs font-mono text-[#007BB5] hover:underline"
-              >
-                <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
-                Zurvan-Core/Zurvan
-              </a>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={refreshingReleases || checkingReleases || Boolean(switchingTag)}
-                onClick={() => void handleRefreshReleases()}
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${refreshingReleases || checkingReleases ? "animate-spin" : ""}`}
-                  strokeWidth={1.75}
-                />
-                {isFa ? "بررسی آپدیت" : "Check Updates"}
-              </Button>
-            </div>
-
-            <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-              {(versionInfo?.releases ?? []).length === 0 ? (
-                <div className="rounded-lg bg-[#161616] border border-[#6E6E6E]/20 px-4 py-6 text-center text-xs text-[#6E6E6E]">
-                  {checkingReleases || refreshingReleases
-                    ? (isFa ? "در حال دریافت لیست نسخه‌ها از گیت‌هاب..." : "Loading releases from GitHub...")
-                    : (isFa ? "نسخه‌ای دریافت نشد. دکمه بررسی آپدیت را بزنید." : "No releases loaded. Click Check Updates.")}
-                </div>
-              ) : (
-                (versionInfo?.releases ?? []).map((r) => {
-                  const isCurrent = Boolean(installedCoreTag) && r.tag.toLowerCase() === installedCoreTag.toLowerCase();
-                  const isLatest = Boolean(versionInfo?.latest_tag) && r.tag === versionInfo?.latest_tag;
-                  const isBusy = switchingTag === r.tag;
-                  const canClick = Boolean(r.download_url) && !isCurrent && !switchingTag;
-
-                  return (
-                    <button
-                      key={r.tag}
-                      type="button"
-                      disabled={!canClick}
-                      onClick={() => void handleSwitchCore(r.tag)}
-                      className={`w-full flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
-                        isCurrent
-                          ? "border-[#007BB5]/60 bg-[#007BB5]/10 cursor-default"
-                          : canClick
-                            ? "border-[#6E6E6E]/25 bg-[#161616] hover:border-[#007BB5]/60 hover:bg-[#161616]/80 cursor-pointer"
-                            : "border-[#6E6E6E]/15 bg-[#161616]/50 opacity-55 cursor-not-allowed"
-                      }`}
-                    >
-                      <div className="flex flex-col gap-0.5 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-semibold font-mono text-[#FDFDFD]">{r.tag}</span>
-                          {isLatest && (
-                            <Badge tone={versionInfo?.update_available ? "orange" : "blue"}>
-                              {isFa ? "آخرین نسخه" : "Latest"}
-                            </Badge>
-                          )}
-                          {isCurrent && (
-                            <Badge tone="blue">
-                              <Check className="h-3 w-3" />
-                              {isFa ? "نصب‌شده" : "Installed"}
-                            </Badge>
-                          )}
-                          {r.prerelease && (
-                            <Badge tone="grey">{isFa ? "پیش‌نسخه" : "Pre-release"}</Badge>
-                          )}
-                        </div>
-                        <span className="text-[11px] font-mono text-[#6E6E6E]">
-                          {r.published_at ? r.published_at.slice(0, 10) : ""}
-                          {!r.download_url ? (isFa ? " · ناموجود برای این معماری" : " · No asset for arch") : ""}
-                        </span>
-                      </div>
-
-                      <span className="shrink-0 text-[11px] font-medium text-[#007BB5]">
-                        {isBusy ? (
-                          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                        ) : isCurrent ? (
-                          ""
-                        ) : r.download_url ? (
-                          isFa ? "نصب" : "Switch"
-                        ) : (
-                          ""
-                        )}
-                      </span>
-                    </button>
-                  );
-                })
-              )}
-
-              {versionInfo?.has_local_backup && (
-                <button
-                  type="button"
-                  disabled={Boolean(switchingTag)}
-                  onClick={() => void handleSwitchCore("local-backup")}
-                  className="w-full flex items-center justify-between gap-3 rounded-lg border border-[#6E6E6E]/25 bg-[#161616] px-3.5 py-2.5 text-left hover:border-[#F08700]/60 transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <div className="flex items-center gap-2 text-xs text-[#FDFDFD]/85">
-                    <RotateCcw className="h-3.5 w-3.5 text-[#F08700]" />
-                    <span>{isFa ? "بازگشت به نسخه قبلی ذخیره‌شده" : "Restore Previous Local Backup"}</span>
-                  </div>
-                  <span className="text-[11px] font-medium text-[#F08700]">
-                    {switchingTag === "local-backup" ? (
-                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      isFa ? "بازگشت" : "Rollback"
-                    )}
-                  </span>
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
     </motion.div>
   );
 }

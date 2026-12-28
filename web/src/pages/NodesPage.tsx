@@ -1,17 +1,34 @@
+import { Dialog } from "@base-ui/react/dialog";
+import { NodeControls, useControls } from "@/components/node-controls";
+import { ConfirmAction } from "@/components/confirm-action";
+import { NodeAssignments, useFleet } from "@/components/fleet";
+import { CopyableField } from "@/components/ui/origin-inputs";
 import { useI18n } from "@/lib/i18n";
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { useQuery } from "@tanstack/react-query";
 import createGlobe from "cobe";
-import { ArrowRightLeft, CheckCircle2, Globe2, MapPin, Pencil, Plus, RefreshCw, Server, Trash2, TriangleAlert, X, Zap } from "lucide-react";
-import { motion } from "motion/react";
+import { Activity, Globe2, KeyRound, MapPin, Pencil, Plus, Radar, Server, ShieldCheck, Terminal, Trash2, X } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { CountryFlag, getCountryName } from "@/components/ui/country-flag";
-import { CopyableField } from "@/components/ui/origin-inputs";
-import { Badge, Button, Card, InlineAlert, Input } from "@/components/ui/primitives";
+import {
+  Badge,
+  Button,
+  Card,
+  InlineAlert,
+  Input,
+} from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
-import { opsApi } from "@/lib/api";
-import { SPRING_RAIL, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
+import {
+  api,
+  apiFetch,
+  opsApi,
+  systemApi,
+  type NodeProbeResult,
+  type NodeRecord,
+} from "@/lib/api";
+import { EASE_OUT, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
 import { formatBytes, formatLabel } from "@/lib/utils";
 
 const CITY_PRESETS: Array<{
@@ -35,201 +52,208 @@ const CITY_PRESETS: Array<{
 
 export function NodesPage() {
   const { t } = useI18n();
-  const { data: nodes, refetch } = useQuery({
+  const fleet = useFleet();
+  const tools = useControls(fleet.superAdmin, fleet.fa);
+  const {
+    data: nodes,
+    refetch,
+    isPending,
+    error,
+  } = useQuery({
     queryKey: ["nodes"],
     queryFn: opsApi.listNodes,
     refetchInterval: 10_000,
   });
 
+  const [showMap, setShowMap] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const phiRef = useRef(0.6);
-  const markersRef = useRef<Array<{ location: [number, number]; size: number }>>([
-    { location: [50.11, 8.68], size: 0.06 },
-  ]);
-  const globeRef = useRef<ReturnType<typeof createGlobe> | null>(null);
   const [listRef] = useAutoAnimate();
-  const [addModalOpen, setAddModalOpen] = useState(false);
-  const [addTab, setAddTab] = useState<"auto" | "manual">("auto");
-  const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
-  const [sshPort, setSshPort] = useState("22");
-  const [sshUsername, setSshUsername] = useState("root");
-  const [sshPassword, setSshPassword] = useState("");
-  const [autoInstalling, setAutoInstalling] = useState(false);
-  const [installLog, setInstallLog] = useState<string | null>(null);
-  const [installError, setInstallError] = useState<string | null>(null);
-  const [name, setName] = useState("eu-fra-01");
-  const [address, setAddress] = useState("198.51.100.10");
+  const [name, setName] = useState("");
+  const [address, setAddress] = useState("");
   const [apiPort, setApiPort] = useState("9090");
-  const [tags, setTags] = useState("EU-Edge, Exit");
+  const [tags, setTags] = useState("");
+  const [allowedIps, setAllowedIps] = useState("");
   const [cityIdx, setCityIdx] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const { locale } = useI18n();
-  const isFa = locale === "fa";
-  const { data: tunnels, refetch: refetchTunnels } = useQuery({
-    queryKey: ["smart-tunnels"],
-    queryFn: opsApi.listTunnels,
+
+  const [editing, setEditing] = useState<NodeRecord | null>(null);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("all");
+  const [probes, setProbes] = useState<Record<string, NodeProbeResult>>({});
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [probingAll, setProbingAll] = useState(false);
+  const [connectNode, setConnectNode] = useState<NodeRecord | null>(null);
+  const [issuedKey, setIssuedKey] = useState<string | null>(null);
+  const [issuingKey, setIssuingKey] = useState(false);
+  const [revokingKeyId, setRevokingKeyId] = useState<string | null>(null);
+  const apiKeysQuery = useQuery({
+    queryKey: ["api-keys"],
+    queryFn: systemApi.listApiKeys,
+    enabled: Boolean(connectNode),
   });
+  const [showLocalSessions, setShowLocalSessions] = useState(false);
+  const [killingSession, setKillingSession] = useState<number | null>(null);
+  const localSessions = useQuery({
+    queryKey: ["zurvan-connections"],
+    queryFn: api.zurvanConnections,
+    enabled: showLocalSessions,
+    refetchInterval: showLocalSessions ? 5_000 : false,
+  });
+  const fa = fleet.fa;
 
-  // Edit Node Modal state
-  const [editingNode, setEditingNode] = useState<any | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editAddress, setEditAddress] = useState("");
-  const [editPort, setEditPort] = useState("9090");
-  const [editCountry, setEditCountry] = useState("");
-  const [editTags, setEditTags] = useState("");
-  const [editSaving, setEditSaving] = useState(false);
+  const nodeEdgeKeys = connectNode
+    ? (apiKeysQuery.data ?? []).filter(
+        (k) =>
+          k.name === `edge:${connectNode.id}` ||
+          k.name.startsWith(`edge:${connectNode.id}:`),
+      )
+    : [];
 
-  // Smart Tunneling form state
-  const [tunSourceId, setTunSourceId] = useState("");
-  const [tunTargetId, setTunTargetId] = useState("");
-  const [tunMethod, setTunMethod] = useState("backhaul");
-  const [tunTransport, setTunTransport] = useState("tcp");
-  const [tunListenPort, setTunListenPort] = useState("443");
-  const [tunTargetPort, setTunTargetPort] = useState("443");
-  const [tunCreating, setTunCreating] = useState(false);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
-
-  const openEditNode = (n: any) => {
-    setEditingNode(n);
-    setEditName(n.name);
-    setEditAddress(n.address);
-    setEditPort(String(n.api_port));
-    setEditCountry(n.country_code ?? "");
+  const rotateAgentKey = async (node: NodeRecord) => {
+    if (issuingKey) return;
+    setIssuingKey(true);
     try {
-      const parsed = JSON.parse(n.tags_json || "[]");
-      setEditTags(Array.isArray(parsed) ? parsed.join(", ") : "");
-    } catch {
-      setEditTags("");
-    }
-  };
-
-  const handleSaveNode = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!editingNode) return;
-    setEditSaving(true);
-    try {
-      await opsApi.updateNode(editingNode.id, {
-        name: editName.trim(),
-        address: editAddress.trim(),
-        api_port: Number(editPort) || 9090,
-        tags: editTags.split(",").map((s) => s.trim()).filter(Boolean),
-        country_code: editCountry.trim() ? editCountry.trim().toUpperCase() : null,
-      });
-      toast.success(isFa ? "نود با موفقیت ویرایش شد" : "Node updated");
-      setEditingNode(null);
-      void refetch();
+      const res = await opsApi.rotateNodeAgentKey(node.id);
+      setIssuedKey(res.raw_token);
+      void apiKeysQuery.refetch();
+      toast.success(
+        fa
+          ? `کلید اختصاصی نود «${node.name}» صادر/تعویض شد (فقط یک بار نمایش داده می‌شود)`
+          : `Scoped key rotated for '${node.name}' (shown once)`,
+      );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to update node");
+      const msg = err instanceof Error ? err.message : "Failed to rotate node key";
+      toast.error(msg);
+      throw err;
     } finally {
-      setEditSaving(false);
+      setIssuingKey(false);
     }
   };
 
-  const handleCreateTunnel = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!tunSourceId || !tunTargetId) {
-      toast.error(isFa ? "لطفاً نود مبدا و مقصد را انتخاب کنید" : "Please select both source and destination nodes");
-      return;
-    }
-    setTunCreating(true);
+  const revokeEdgeKey = async (keyId: string) => {
+    if (revokingKeyId) return;
+    setRevokingKeyId(keyId);
     try {
-      const res = await opsApi.createTunnel({
-        source_node_id: tunSourceId,
-        target_node_id: tunTargetId,
-        method: tunMethod,
-        transport: tunTransport,
-        listen_port: Number(tunListenPort) || 443,
-        target_port: Number(tunTargetPort) || 443,
-      });
-      if (res.status === "active") {
-        toast.success(
-          isFa
-            ? `تانل با موفقیت برقرار و تست شد (${res.latency_ms ?? 0}ms)`
-            : `Tunnel active and verified (${res.latency_ms ?? 0}ms)`,
-        );
+      await systemApi.deleteApiKey(keyId);
+      void apiKeysQuery.refetch();
+      toast.success(fa ? "کلید نود باطل شد" : "Node key revoked");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to revoke node key");
+    } finally {
+      setRevokingKeyId(null);
+    }
+  };
+
+  const killSession = async (id: number) => {
+    setKillingSession(id);
+    try {
+      await api.zurvanKillSession(id);
+      toast.success(fa ? "نشست بسته شد" : "Session terminated");
+      void localSessions.refetch();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to terminate session");
+    } finally {
+      setKillingSession(null);
+    }
+  };
+
+  const probeOne = async (id: string) => {
+    setProbingId(id);
+    try {
+      const res = await opsApi.probeNode(id);
+      setProbes((prev) => ({ ...prev, [id]: res }));
+      if (res.reachable) {
+        toast.success(`${res.name}: ${res.latency_ms ?? 0} ms`);
       } else {
-        toast.warning(res.diagnostic_hint || res.last_error || "Tunnel created with warnings — see diagnostics");
+        toast.warning(`${res.name}: ${res.error ?? (fa ? "غیرقابل دسترس" : "Unreachable")}`);
       }
-      setTunnelModalOpen(false);
-      void refetchTunnels();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to create tunnel");
+      toast.error(err instanceof Error ? err.message : "Probe failed");
     } finally {
-      setTunCreating(false);
+      setProbingId(null);
     }
   };
 
-  const handleRetryTunnel = async (id: string) => {
-    setRetryingId(id);
+  const probeAll = async () => {
+    setProbingAll(true);
     try {
-      const res = await opsApi.retryTunnel(id);
-      if (res.status === "active") {
-        toast.success(isFa ? `تست تانل موفق بود (${res.latency_ms ?? 0}ms)` : `Tunnel verified (${res.latency_ms ?? 0}ms)`);
-      } else {
-        toast.warning(res.diagnostic_hint || res.last_error || "Still unreachable");
-      }
-      void refetchTunnels();
+      const list = await opsApi.probeAllNodes();
+      const map: Record<string, NodeProbeResult> = {};
+      for (const item of list) map[item.id] = item;
+      setProbes(map);
+      const okCount = list.filter((x) => x.reachable).length;
+      toast.success(
+        fa
+          ? `تست تأخیر انجام شد: ${okCount} از ${list.length} نود در دسترس`
+          : `Latency probe complete: ${okCount}/${list.length} reachable`,
+      );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Retry failed");
+      toast.error(err instanceof Error ? err.message : "Probe failed");
     } finally {
-      setRetryingId(null);
+      setProbingAll(false);
     }
   };
-
-  const displayNodeAddress = (n: any): string => {
-    if (n.address && n.address !== "127.0.0.1" && n.address !== "localhost") {
-      return `${n.address}:${n.api_port}`;
-    }
-    try {
-      const parsed = JSON.parse(n.tags_json || "[]");
-      if (Array.isArray(parsed)) {
-        const pub = parsed.find((x: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(String(x).trim()) && !String(x).startsWith("127."));
-        if (pub) return `${pub} (${n.address}:${n.api_port})`;
-      }
-    } catch {}
-    return `${n.address}:${n.api_port}`;
+  const labels: Record<string, string> = {
+    online: "آنلاین",
+    offline: "آفلاین",
+    provisioning: "در انتظار اتصال",
   };
-
+  const filtered = (nodes ?? []).filter(
+    (n) =>
+      (status === "all" || n.status === status) &&
+      [n.name, n.address, n.tags_json, n.country_code]
+        .join(" ")
+        .toLowerCase()
+        .includes(search.trim().toLowerCase()),
+  );
+  function start(node: NodeRecord | null) {
+    setEditing(node);
+    setName(node?.name ?? "");
+    setAddress(node?.address ?? "");
+    setApiPort(String(node?.api_port ?? 9090));
+    setTags(node ? JSON.parse(node.tags_json).join(", ") : "");
+    setAllowedIps((node?.allowed_ips ?? []).join(", "));
+    setCityIdx(node ? -1 : 0);
+    setErrorMsg(null);
+    setOpen(true);
+    requestAnimationFrame(() => document.getElementById("node-name")?.focus());
+  }
   useEffect(() => {
-    const nextMarkers = (nodes ?? [])
+    const canvas = canvasRef.current;
+    if (!canvas || !showMap) return;
+    const markers = (nodes ?? [])
       .filter((n) => typeof n.lat === "number" && typeof n.lon === "number")
       .map((n) => ({
         location: [n.lat as number, n.lon as number] as [number, number],
-        size: n.is_local ? 0.09 : 0.065,
+        size: n.is_local ? 0.09 : 0.06,
       }));
-    markersRef.current = nextMarkers.length > 0
-      ? nextMarkers
-      : [{ location: [50.11, 8.68], size: 0.06 }];
-    if (globeRef.current) {
-      globeRef.current.update({ phi: phiRef.current, markers: markersRef.current });
-    }
-  }, [nodes]);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const GLOBE_SIZE = 280;
+    let phi = 0.6;
     const globe = createGlobe(canvas, {
-      devicePixelRatio: 2,
-      width: GLOBE_SIZE,
-      height: GLOBE_SIZE,
-      phi: phiRef.current,
-      theta: 0.22,
+      devicePixelRatio: 1,
+      width: 280,
+      height: 280,
+      phi,
+      theta: 0.25,
       dark: 1,
       diffuse: 1.2,
-      mapSamples: 14_000,
-      mapBrightness: 6,
-      baseColor: [0.13, 0.14, 0.16],
-      markerColor: [0, 0.56, 0.85],
-      glowColor: [0.07, 0.2, 0.3],
-      markers: markersRef.current,
+      mapSamples: 4_000,
+      mapBrightness: 5.5,
+      baseColor: [0.14, 0.14, 0.14],
+      markerColor: [0, 0.48, 0.71],
+      glowColor: [0.08, 0.18, 0.25],
+      markers,
     });
-    globeRef.current = globe;
 
     let rafId = 0;
-    const tick = () => {
-      phiRef.current += 0.0025;
-      globe.update({ phi: phiRef.current, markers: markersRef.current });
+    let last = 0;
+    const tick = (now: number) => {
+      if (now - last >= 65) {
+        last = now;
+        phi += 0.012;
+        globe.update({ phi });
+      }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
@@ -237,786 +261,758 @@ export function NodesPage() {
     return () => {
       cancelAnimationFrame(rafId);
       globe.destroy();
-      globeRef.current = null;
     };
-  }, []);
-
-  const handleAutoInstall = async (e: FormEvent) => {
-    e.preventDefault();
-    setInstallError(null);
-    setInstallLog(null);
-    setAutoInstalling(true);
-    const city = CITY_PRESETS[cityIdx] ?? CITY_PRESETS[0];
-    try {
-      const res = await opsApi.autoInstallNode({
-        name: name.trim(),
-        host: address.trim(),
-        ssh_port: Number(sshPort) || 22,
-        ssh_username: sshUsername.trim() || "root",
-        ssh_password: sshPassword,
-        api_port: Number(apiPort) || 9090,
-        tags: tags.split(",").map((t) => t.trim()).filter(Boolean),
-        country_code: city.cc,
-        lat: city.lat,
-        lon: city.lon,
-        controller_url: window.location.origin,
-      });
-      setInstallLog(res.log);
-      setSshPassword("");
-      toast.success(isFa ? `نود ${res.node.name} به‌صورت خودکار نصب و متصل شد` : res.message);
-      void refetch();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Auto-install failed";
-      setInstallError(msg);
-      toast.error(isFa ? "نصب خودکار ناموفق بود" : "Auto-install failed");
-    } finally {
-      setAutoInstalling(false);
-    }
-  };
+  }, [nodes, showMap]);
 
   const handleRegister = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const city = CITY_PRESETS[cityIdx] ?? CITY_PRESETS[0];
+    if (busy) return;
+    setBusy(true);
+    const city =
+      editing && cityIdx === -1
+        ? { cc: editing.country_code, lat: editing.lat, lon: editing.lon }
+        : (CITY_PRESETS[cityIdx] ?? CITY_PRESETS[0]);
     try {
-      await opsApi.createNode({
+      const payload = {
         name,
         address,
-        api_port: Number(apiPort) || 9090,
+        api_port: Number(apiPort),
         tags: tags
-          .split(",")
+          .split(/[,،]/)
           .map((t) => t.trim())
+          .filter(Boolean),
+        allowed_ips: allowedIps
+          .split(/[,،\n]/)
+          .map((s) => s.trim())
           .filter(Boolean),
         country_code: city.cc,
         lat: city.lat,
         lon: city.lon,
-      });
-      toast.success(t("Edge node '{name}' registered", { name }));
+      };
+      if (editing)
+        await apiFetch<void>(`/nodes/${editing.id}`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+      else await opsApi.createNode(payload);
+      setOpen(false);
+      toast.success(
+        editing
+          ? fa
+            ? "نود ویرایش شد"
+            : "Node updated"
+          : t("Edge node '{name}' registered", { name }),
+      );
       setName("");
-      setAddModalOpen(false);
+      void fleet.refresh();
       void refetch();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Node registration failed";
+      const msg =
+        err instanceof Error ? err.message : "Node registration failed";
       setErrorMsg(msg);
       toast.error(msg);
+    } finally {
+      setBusy(false);
     }
   };
 
-  const nodeList = nodes ?? [];
-  const onlineCount = nodeList.filter((n) => n.status === "online").length;
-  const totalNodeTraffic = nodeList.reduce(
-    (acc, n) => acc + (n.traffic_down_bytes ?? 0) + (n.traffic_up_bytes ?? 0),
-    0,
-  );
-  const tunnelList = tunnels ?? [];
-
   return (
-    <motion.div variants={STAGGER_CONTAINER} initial="hidden" animate="show" className="space-y-5">
+    <motion.div
+      variants={STAGGER_CONTAINER}
+      initial="hidden"
+      animate="show"
+      className="space-y-5"
+    >
       <motion.div variants={STAGGER_ITEM} className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#FDFDFD]">
             {t("nodes.title")}
           </h1>
-          <p className="text-xs text-[#6E6E6E]">
-            {t("nodes.subtitle")}
-          </p>
+          <p className="text-xs text-[#6E6E6E]">{t("nodes.subtitle")}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
             variant="secondary"
-            onClick={() => setTunnelModalOpen(true)}
+            disabled={probingAll}
+            onClick={() => void probeAll()}
           >
-            <ArrowRightLeft className="h-3.5 w-3.5 text-[#F08700]" strokeWidth={1.75} />
-            <span>{isFa ? "تانل هوشمند" : "Smart Tunneling"}</span>
+            <Radar size={14} className={probingAll ? "animate-spin" : ""} />
+            {fa ? "تست تأخیر همه نودها" : "Probe All Latency"}
           </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => setAddModalOpen(true)}
-          >
-            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-            <span>{isFa ? "ثبت نود جدید" : "Add Node"}</span>
-          </Button>
+          {fleet.admin && (
+            <Button size="sm" disabled={open} onClick={() => start(null)}>
+              <Plus size={15} />
+              {fa ? "افزودن نود" : "Add Node"}
+            </Button>
+          )}
         </div>
       </motion.div>
 
-      <InlineAlert message={errorMsg} onDismiss={() => setErrorMsg(null)} />
-
-      <motion.div variants={STAGGER_ITEM} className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-        <Card className="lg:col-span-5 p-5 flex flex-col justify-between gap-4 relative overflow-hidden">
-          <div className="flex items-center justify-between gap-2 relative z-10">
-            <div className="flex items-center gap-2 text-xs font-mono text-[#FDFDFD]/80">
-              <Globe2 className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
-              <span>{isFa ? "کره زنده نودها" : "Live Fleet Globe"}</span>
-            </div>
-            <Badge tone="blue" className="font-mono">
-              {isFa ? `${onlineCount}/${nodeList.length} آنلاین` : `${onlineCount}/${nodeList.length} online`}
-            </Badge>
-          </div>
-
-          <div className="flex w-full items-center justify-center py-2">
-            <div className="relative h-[280px] w-[280px] shrink-0">
-              <div className="pointer-events-none absolute inset-0 rounded-full bg-[radial-gradient(circle,rgba(0,123,181,0.22)_0%,rgba(0,123,181,0.05)_55%,transparent_75%)]" />
-              <div className="relative z-10 h-[280px] w-[280px]">
-                <canvas ref={canvasRef} style={{ width: "100%", height: "100%" }} className="block" />
-              </div>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-3 gap-2 pt-3 border-t border-[#6E6E6E]/20 relative z-10">
-            <div className="rounded-lg bg-[#161616] px-3 py-2">
-              <div className="text-[10px] text-[#6E6E6E]">{isFa ? "کل نودها" : "Nodes"}</div>
-              <div className="text-sm font-semibold font-mono text-[#FDFDFD] mt-0.5">{nodeList.length}</div>
-            </div>
-            <div className="rounded-lg bg-[#161616] px-3 py-2">
-              <div className="text-[10px] text-[#6E6E6E]">{isFa ? "آنلاین" : "Online"}</div>
-              <div className="text-sm font-semibold font-mono text-emerald-400 mt-0.5">{onlineCount}</div>
-            </div>
-            <div className="rounded-lg bg-[#161616] px-3 py-2">
-              <div className="text-[10px] text-[#6E6E6E]">{isFa ? "کل ترافیک" : "Traffic"}</div>
-              <div className="text-sm font-semibold font-mono text-[#007BB5] mt-0.5 truncate">{formatBytes(totalNodeTraffic)}</div>
-            </div>
+      <motion.div variants={STAGGER_ITEM} className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <Card className="p-3.5 bg-[#161616]">
+          <div className="text-[11px] text-[#FDFDFD]/60">{fa ? "کل نودها" : "Total Nodes"}</div>
+          <div className="text-xl font-semibold font-mono tabular-nums mt-1">{(nodes ?? []).length}</div>
+        </Card>
+        <Card className="p-3.5 bg-[#161616]">
+          <div className="text-[11px] text-[#FDFDFD]/60">{fa ? "نودهای آنلاین" : "Online Nodes"}</div>
+          <div className="text-xl font-semibold font-mono tabular-nums text-[#007BB5] mt-1">
+            {(nodes ?? []).filter((n) => n.status === "online").length}
           </div>
         </Card>
-
-        <Card className="lg:col-span-7 p-5 flex flex-col gap-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#FDFDFD]">
-              <Server className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
-              <span>{t("Registered Nodes")}</span>
-            </div>
-            <span className="text-[11px] font-mono text-[#6E6E6E]">
-              {isFa ? `${nodeList.length} سرور ثبت‌شده` : `${nodeList.length} servers`}
-            </span>
+        <Card className="p-3.5 bg-[#161616]">
+          <div className="text-[11px] text-[#FDFDFD]/60">{fa ? "اتصال‌های فعال" : "Active Sessions"}</div>
+          <div className="text-xl font-semibold font-mono tabular-nums mt-1">
+            {(nodes ?? []).reduce((sum, n) => sum + (n.active_connections ?? 0), 0)}
           </div>
+        </Card>
+        <Card className="p-3.5 bg-[#161616]">
+          <div className="text-[11px] text-[#FDFDFD]/60">{fa ? "ترافیک کل ناوگان" : "Fleet Traffic"}</div>
+          <div className="text-xl font-semibold font-mono tabular-nums mt-1">
+            {formatBytes(
+              (nodes ?? []).reduce(
+                (sum, n) => sum + (n.traffic_up_bytes ?? 0) + (n.traffic_down_bytes ?? 0),
+                0,
+              ),
+            )}
+          </div>
+        </Card>
+      </motion.div>
 
-          <div ref={listRef} className="space-y-3 flex-1 overflow-y-auto pr-0.5">
-            {nodeList.length === 0 ? (
-              <div className="flex h-48 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[#6E6E6E]/30 bg-[#161616]/50 text-center px-4">
-                <Server className="h-6 w-6 text-[#6E6E6E]" strokeWidth={1.5} />
-                <div className="text-xs text-[#6E6E6E]">
-                  {isFa ? "هنوز نودی ثبت نشده است" : "No edge nodes registered yet"}
+      {open && (
+        <motion.div
+          initial={{ opacity: 0, y: -6 }}
+          animate={{ opacity: 1, y: 0 }}
+        >
+          <Card className="p-5 space-y-4">
+            <h2 className="text-sm font-semibold">
+              {editing
+                ? fa
+                  ? "ویرایش نود"
+                  : "Edit Node"
+                : t("Register Remote Edge Node")}
+            </h2>
+            <InlineAlert
+              message={errorMsg}
+              onDismiss={() => setErrorMsg(null)}
+            />
+            <form onSubmit={handleRegister} className="space-y-4 text-xs">
+              <div className="grid gap-3 sm:grid-cols-[1fr_1.5fr_7rem]">
+                <label>
+                  {fa ? "نام نود" : "Node Name"}
+                  <Input
+                    id="node-name"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="eu-fra-01"
+                  />
+                </label>
+                <label>
+                  {fa ? "دامنه یا IP" : "Domain or IP"}
+                  <Input
+                    required
+                    dir="ltr"
+                    value={address}
+                    onChange={(e) => setAddress(e.target.value)}
+                    placeholder="edge.example.com"
+                    className="font-mono"
+                  />
+                </label>
+                <label>
+                  {fa ? "پورت API" : "API Port"}
+                  <Input
+                    required
+                    dir="ltr"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={apiPort}
+                    onChange={(e) => setApiPort(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  {fa ? "موقعیت" : "Location"}
+                  <AppSelect
+                    value={String(cityIdx)}
+                    onValueChange={(v) => setCityIdx(Number(v))}
+                    options={[
+                      ...(editing
+                        ? [
+                            {
+                              value: "-1",
+                              label: fa
+                                ? "حفظ موقعیت فعلی"
+                                : "Keep Current Location",
+                            },
+                          ]
+                        : []),
+                      ...CITY_PRESETS.map((c, i) => ({
+                        value: String(i),
+                        label: i === 0 && fa ? "تشخیص از روی IP" : c.label,
+                      })),
+                    ]}
+                  />
                 </div>
-                <Button size="sm" variant="primary" onClick={() => setAddModalOpen(true)}>
-                  <Plus className="h-3.5 w-3.5" />
-                  {isFa ? "ثبت اولین نود" : "Add First Node"}
+                <label>
+                  {fa ? "برچسب‌ها با ویرگول" : "Comma-separated Tags"}
+                  <Input
+                    value={tags}
+                    onChange={(e) => setTags(e.target.value)}
+                    placeholder="EU-Edge, Relay"
+                  />
+                </label>
+              </div>
+              <label className="block">
+                {fa
+                  ? "IP یا CIDR مجاز Agent (اختیاری)"
+                  : "Allowed Agent Source IPs / CIDRs (Optional)"}
+                <Input
+                  dir="ltr"
+                  value={allowedIps}
+                  onChange={(e) => setAllowedIps(e.target.value)}
+                  placeholder="198.51.100.10, 203.0.113.0/24"
+                  className="font-mono"
+                />
+              </label>
+              {editing && name.trim() !== editing.name && (
+                <p className="text-[#F08700]">
+                  {fa
+                    ? "نام نود را در تنظیمات Agent هم تغییر دهید تا ارتباط قطع نماند."
+                    : "Update the Agent name too so it can reconnect."}
+                </p>
+              )}
+              {!editing && (
+                <p>
+                  {fa
+                    ? "پس از ثبت، کلید Agent بسازید و اینباندهای نود را انتخاب کنید."
+                    : "Create an Agent key and assign inbounds after registration."}
+                </p>
+              )}
+              <div className="flex gap-2">
+                <Button disabled={busy || !name.trim() || !address.trim()}>
+                  {editing
+                    ? fa
+                      ? "ذخیره تغییرات"
+                      : "Save Changes"
+                    : t("Register Node")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => setOpen(false)}
+                >
+                  {fa ? "انصراف" : "Cancel"}
                 </Button>
               </div>
-            ) : (
-              nodeList.map((n) => {
-                const regionName = getCountryName(n.country_code);
-                return (
-                  <div
-                    key={n.id}
-                    className="flex items-start sm:items-center justify-between gap-3 rounded-xl border border-[#6E6E6E]/25 bg-[#161616] px-4 py-3.5 hover:border-[#007BB5]/45 transition-colors"
-                  >
-                    <div className="flex items-start sm:items-center gap-3.5 min-w-0">
-                      <CountryFlag code={n.country_code} size="lg" />
-                      <div className="space-y-1.5 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-semibold text-[#FDFDFD] truncate">
-                            {n.name}
-                          </span>
-                          <Badge tone={n.status === "online" ? "blue" : "orange"}>
-                            {formatLabel(n.status)}
+            </form>
+          </Card>
+        </motion.div>
+      )}
+      <motion.div variants={STAGGER_ITEM}>
+        <Card className="p-4 space-y-4">
+          <div className="flex flex-wrap gap-3 items-center">
+            <Server size={18} />
+            <span className="text-sm">
+              {t("Registered Nodes")} · {filtered.length}/{nodes?.length ?? 0}
+            </span>
+            <Input
+              className="flex-1 min-w-44"
+              placeholder={
+                fa
+                  ? "جست‌وجوی نام، آدرس یا برچسب"
+                  : "Search name, address or tag"
+              }
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            <AppSelect
+              className="w-auto"
+              value={status}
+              onValueChange={setStatus}
+              options={[
+                { value: "all", label: fa ? "همه وضعیت‌ها" : "All Statuses" },
+                ...Array.from(new Set((nodes ?? []).map((n) => n.status))).map(
+                  (v) => ({
+                    value: v,
+                    label: fa ? (labels[v] ?? formatLabel(v)) : formatLabel(v),
+                  }),
+                ),
+              ]}
+            />
+            {fleet.admin && (
+              <Button disabled={open} onClick={() => start(null)}>
+                <Plus size={16} />
+                {fa ? "افزودن نود" : "Add Node"}
+              </Button>
+            )}
+          </div>
+          {tools.batch}
+          {error ? (
+            <InlineAlert
+              message={error.message}
+              onDismiss={() => void refetch()}
+            />
+          ) : (
+            !filtered.length && (
+              <p className="text-sm">
+                {isPending
+                  ? fa
+                    ? "در حال دریافت…"
+                    : "Loading…"
+                  : fa
+                    ? "نودی پیدا نشد"
+                    : "No nodes found"}
+              </p>
+            )
+          )}
+          <div
+            ref={listRef}
+            className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start"
+          >
+            {filtered.map((n) => {
+              const regionName = getCountryName(n.country_code);
+              return (
+                <div
+                  key={n.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#6E6E6E]/25 bg-[#161616] px-4 py-3.5 hover-lift"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <CountryFlag code={n.country_code} size="lg" />
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-[#FDFDFD] truncate">
+                          {n.name}
+                        </span>
+                        <Badge tone={n.status === "online" ? "blue" : "orange"}>
+                          {fa
+                            ? (labels[n.status] ?? formatLabel(n.status))
+                            : formatLabel(n.status)}
+                        </Badge>
+                        {n.is_local && (
+                          <Badge tone="grey">{t("Primary")}</Badge>
+                        )}
+                        {(n.allowed_ips?.length ?? 0) > 0 && (
+                          <Badge tone="blue" className="font-mono">
+                            <ShieldCheck size={11} />
+                            {fa
+                              ? `IP قفل‌شده · ${n.allowed_ips?.length ?? 0}`
+                              : `IP Pinned · ${n.allowed_ips?.length ?? 0}`}
                           </Badge>
-                          {n.is_local && <Badge tone="grey">{t("Primary")}</Badge>}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
-                          <span className="font-mono text-[#FDFDFD]/85">
-                            {displayNodeAddress(n)}
+                        )}
+                        {probes[n.id] && (
+                          <Badge
+                            tone={probes[n.id].reachable ? "blue" : "orange"}
+                            className="font-mono"
+                            title={probes[n.id].error ?? undefined}
+                          >
+                            <Activity size={11} />
+                            {probes[n.id].reachable
+                              ? `${probes[n.id].latency_ms ?? 0} ms`
+                              : fa
+                                ? "عدم پاسخ"
+                                : "Unreachable"}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
+                        <span className="font-mono text-[#FDFDFD]/85">
+                          <bdi dir="ltr">
+                            {n.address.includes(":")
+                              ? "[" + n.address + "]"
+                              : n.address}
+                            :{n.api_port}
+                          </bdi>
+                        </span>
+                        {regionName && (
+                          <span className="inline-flex items-center gap-1 text-[#FDFDFD]/75">
+                            <MapPin
+                              className="h-3 w-3 text-[#007BB5] shrink-0"
+                              strokeWidth={2}
+                            />
+                            <span>{regionName}</span>
+                            {n.country_code && (
+                              <span className="font-mono text-[#6E6E6E]">
+                                ({n.country_code.toUpperCase()})
+                              </span>
+                            )}
                           </span>
-                          {regionName && (
-                            <span className="inline-flex items-center gap-1 text-[#FDFDFD]/70">
-                              <MapPin className="h-3 w-3 text-[#007BB5] shrink-0" strokeWidth={2} />
-                              <span>{regionName}</span>
-                              {n.country_code && (
-                                <span className="font-mono text-[#6E6E6E]">
-                                  · {n.country_code.toUpperCase()}
-                                </span>
-                              )}
-                            </span>
-                          )}
-                          {n.last_seen_at && (
-                            <span className="font-mono text-[#6E6E6E]">
-                              · {new Date(n.last_seen_at).toLocaleTimeString()}
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-[#6E6E6E]">
-                          {!n.is_local && ((n.cpu_percent ?? 0) > 0 || (n.memory_used_bytes ?? 0) > 0) && (
+                        )}
+                        {n.last_seen_at && (
+                          <span className="font-mono text-[#6E6E6E]">
+                            ·{" "}
+                            {new Date(n.last_seen_at).toLocaleString(
+                              fa ? "fa-IR" : "en",
+                            )}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-[#6E6E6E] pt-0.5">
+                        {!n.is_local &&
+                          ((n.cpu_percent ?? 0) > 0 ||
+                            (n.memory_used_bytes ?? 0) > 0) && (
                             <>
-                              <span>CPU {(n.cpu_percent ?? 0).toFixed(1)}%</span>
-                              <span>RAM {formatBytes(n.memory_used_bytes ?? 0)}</span>
+                              <span>
+                                CPU {(n.cpu_percent ?? 0).toFixed(1)}%
+                              </span>
+                              <span>
+                                RAM {formatBytes(n.memory_used_bytes ?? 0)}
+                              </span>
                             </>
                           )}
-                          <span>{n.active_connections ?? 0} Conns</span>
-                          <span className="text-[#007BB5]">
-                            ↓ {formatBytes(n.traffic_down_bytes ?? 0)}
-                          </span>
-                          <span className="text-[#F08700]">
-                            ↑ {formatBytes(n.traffic_up_bytes ?? 0)}
-                          </span>
-                          <span className="text-[#FDFDFD]/85">
-                            {t("nodes.traffic")}: {formatBytes((n.traffic_down_bytes ?? 0) + (n.traffic_up_bytes ?? 0))}
-                          </span>
-                        </div>
+                        <span>
+                          {n.active_connections ?? 0}{" "}
+                          {fa ? "اتصال" : "Connections"}
+                        </span>
+                        <span className="text-[#007BB5]">
+                          ↓ {formatBytes(n.traffic_down_bytes ?? 0)}
+                        </span>
+                        <span className="text-[#F08700]">
+                          ↑ {formatBytes(n.traffic_up_bytes ?? 0)}
+                        </span>
+                        <span className="text-[#FDFDFD]/85">
+                          {t("nodes.traffic")}:{" "}
+                          {formatBytes(
+                            (n.traffic_down_bytes ?? 0) +
+                              (n.traffic_up_bytes ?? 0),
+                          )}
+                        </span>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        title={isFa ? "ویرایش نود" : "Edit Node"}
-                        onClick={() => openEditNode(n)}
-                      >
-                        <Pencil className="h-4 w-4 text-[#007BB5]" />
-                      </Button>
-                      {!n.is_local && (
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          onClick={async () => {
-                            await opsApi.deleteNode(n.id);
-                            toast.success(t("Removed node '{name}'", { name: n.name }));
-                            void refetch();
-                          }}
-                        >
-                          <Trash2 className="h-4 w-4 text-[#F08700]" />
-                        </Button>
-                      )}
-                    </div>
                   </div>
-                );
-              })
-            )}
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="whitespace-nowrap shrink-0"
+                      disabled={probingId === n.id}
+                      onClick={() => void probeOne(n.id)}
+                      title={fa ? "تست تأخیر" : "Probe Latency"}
+                    >
+                      <Radar size={14} className={probingId === n.id ? "animate-spin" : ""} />
+                      {fa ? "پینگ" : "Ping"}
+                    </Button>
+                    {fleet.superAdmin && !n.is_local && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="whitespace-nowrap shrink-0"
+                        onClick={() => {
+                          setIssuedKey(null);
+                          setConnectNode(n);
+                        }}
+                      >
+                        <Terminal size={14} />
+                        {fa ? "اتصال Agent" : "Connect Agent"}
+                      </Button>
+                    )}
+                    {fleet.admin && !n.is_local && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          className="whitespace-nowrap shrink-0"
+                          disabled={open}
+                          onClick={() => start(n)}
+                        >
+                          <Pencil size={14} />
+                          {fa ? "ویرایش" : "Edit"}
+                        </Button>
+                        <ConfirmAction
+                          label={fleet.fa ? "حذف نود" : "Remove node"}
+                          description={n.name + " · " + n.address}
+                          run={async () => {
+                            await opsApi.deleteNode(n.id);
+                            await Promise.all([refetch(), fleet.refresh()]);
+                          }}
+                        />
+                      </>
+                    )}
+                  </div>
+                  {n.tags_json !== "[]" && (
+                    <p className="w-full text-xs break-words">
+                      {JSON.parse(n.tags_json).join(" · ")}
+                    </p>
+                  )}
+                  <NodeControls node={n} tools={tools} />
+                  {n.is_local && (
+                    <div className="w-full space-y-2 border-t border-[#6E6E6E]/25 pt-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          aria-expanded={showLocalSessions}
+                          onClick={() => setShowLocalSessions((v) => !v)}
+                        >
+                          <Activity size={13} />
+                          {fa ? "اتصالات زنده هسته محلی" : "Local Live Sessions"}
+                          {showLocalSessions && localSessions.data
+                            ? ` (${localSessions.data.length})`
+                            : ""}
+                        </Button>
+                      </div>
+                      <AnimatePresence initial={false}>
+                        {showLocalSessions && (
+                          <motion.div
+                            initial={{ opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: "auto" }}
+                            exit={{ opacity: 0, height: 0 }}
+                            transition={{ duration: 0.16, ease: EASE_OUT }}
+                            className="overflow-hidden space-y-1.5"
+                          >
+                            {localSessions.isPending ? (
+                              <div className="rounded-lg bg-[#242424] px-3 py-2 text-[#FDFDFD]/60">
+                                {fa ? "در حال دریافت نشست‌ها..." : "Loading live sessions..."}
+                              </div>
+                            ) : !(localSessions.data?.length) ? (
+                              <div className="rounded-lg bg-[#242424] px-3 py-2 text-[#FDFDFD]/55">
+                                {fa ? "اتصال فعالی روی هسته محلی نیست." : "No active connections on local core."}
+                              </div>
+                            ) : (
+                              <div className="max-h-48 overflow-y-auto space-y-1">
+                                {localSessions.data.slice(0, 40).map((conn) => (
+                                  <div
+                                    key={conn.id}
+                                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#242424] px-3 py-1.5 border border-[#6E6E6E]/20"
+                                  >
+                                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                      <Badge tone="blue" className="font-mono">
+                                        {conn.inbound}
+                                      </Badge>
+                                      <span dir="ltr" className="font-mono text-[11px] text-[#FDFDFD]/85 truncate max-w-[14rem]">
+                                        {conn.destination}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-2 font-mono text-[11px]">
+                                      <span className="text-[#007BB5]">
+                                        ↓ {formatBytes(conn.download)}
+                                      </span>
+                                      <span className="text-[#F08700]">
+                                        ↑ {formatBytes(conn.upload)}
+                                      </span>
+                                      <Button
+                                        size="icon"
+                                        variant="ghost"
+                                        disabled={killingSession === conn.id}
+                                        onClick={() => void killSession(conn.id)}
+                                        title={fa ? "قطع نشست" : "Kill Session"}
+                                      >
+                                        <X size={13} />
+                                      </Button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </div>
+                  )}
+                  <NodeAssignments node={n} fleet={fleet} />
+                </div>
+              );
+            })}
           </div>
         </Card>
       </motion.div>
 
       <motion.div variants={STAGGER_ITEM}>
-        <Card className="p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#FDFDFD]">
-              <ArrowRightLeft className="h-4 w-4 text-[#F08700]" strokeWidth={1.75} />
-              <span>{isFa ? "تانل‌های هوشمند فعال" : "Smart Tunnels"}</span>
-              <Badge tone={tunnelList.length > 0 ? "blue" : "grey"} className="font-mono">
-                {tunnelList.length}
-              </Badge>
-            </div>
-            <Button size="sm" variant="secondary" onClick={() => setTunnelModalOpen(true)}>
-              <Plus className="h-3.5 w-3.5" />
-              {isFa ? "ساخت تانل جدید" : "New Tunnel"}
-            </Button>
+        <Card className="p-5 flex flex-col items-center justify-center gap-3">
+          <div className="flex items-center gap-2 text-xs font-mono text-[#6E6E6E] self-start">
+            <Globe2 className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
+            {fleet.fa ? "نقشهٔ نودها" : "Fleet map"} ({(nodes ?? []).length})
           </div>
-
-          {tunnelList.length === 0 ? (
-            <div className="rounded-lg bg-[#161616] border border-[#6E6E6E]/20 px-4 py-4 text-xs text-[#6E6E6E] flex flex-wrap items-center justify-between gap-2">
-              <span>
-                {isFa
-                  ? "هنوز تانلی ساخته نشده است. با دکمه «تانل هوشمند» روش‌هایی مثل BackPack، WatTunnel یا C-Tunnel را راه‌اندازی کنید."
-                  : "No tunnels configured yet. Click Smart Tunneling to set up BackPack, WatTunnel, C-Tunnel, and more."}
-              </span>
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {tunnelList.map((tun) => (
-                <div key={tun.id} className="rounded-lg border border-[#6E6E6E]/25 bg-[#161616] p-3.5 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      {tun.status === "active" ? (
-                        <CheckCircle2 className="h-4 w-4 text-[#007BB5]" />
-                      ) : (
-                        <TriangleAlert className="h-4 w-4 text-[#F08700]" />
-                      )}
-                      <span className="text-xs font-semibold text-[#FDFDFD]">{tun.name}</span>
-                      <Badge tone={tun.status === "active" ? "blue" : "orange"}>
-                        {tun.status === "active"
-                          ? isFa ? `فعال · ${tun.latency_ms ?? 0}ms` : `Active · ${tun.latency_ms ?? 0}ms`
-                          : tun.status === "degraded"
-                            ? isFa ? "نیاز به اجرای سرویس مبدا" : "Awaiting Source Listener"
-                            : isFa ? "خطا در اتصال" : "Connection Failed"}
-                      </Badge>
-                      <span className="text-[11px] font-mono text-[#6E6E6E]">
-                        {tun.method.toUpperCase()} · {tun.transport.toUpperCase()} · :{tun.listen_port} → :{tun.target_port}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={retryingId === tun.id}
-                        onClick={() => void handleRetryTunnel(tun.id)}
-                      >
-                        <RefreshCw className={`h-3.5 w-3.5 ${retryingId === tun.id ? "animate-spin" : ""}`} />
-                        <span>{isFa ? "تلاش مجدد" : "Retry"}</span>
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        onClick={async () => {
-                          await opsApi.deleteTunnel(tun.id);
-                          void refetchTunnels();
-                        }}
-                      >
-                        <Trash2 className="h-3.5 w-3.5 text-[#F08700]" />
-                      </Button>
-                    </div>
-                  </div>
-                  {(tun.diagnostic_hint || tun.last_error) && (
-                    <div className="rounded-md bg-[#F08700]/10 border border-[#F08700]/30 px-3 py-2 text-xs text-[#F08700] space-y-1">
-                      {tun.diagnostic_hint && <div>{tun.diagnostic_hint}</div>}
-                      {tun.last_error && <div className="font-mono text-[10px] opacity-80">{tun.last_error}</div>}
-                    </div>
-                  )}
-                  <details className="text-[11px]">
-                    <summary className="cursor-pointer text-[#007BB5] hover:underline">
-                      {isFa ? "نمایش کانفیگ آماده برای نود مبدا و مقصد" : "Show generated tunnel config"}
-                    </summary>
-                    <pre className="mt-2 rounded-md bg-[#1D1D1D] p-2.5 font-mono text-[11px] text-[#FDFDFD]/85 overflow-x-auto whitespace-pre-wrap">
-                      {tun.config_preview}
-                    </pre>
-                  </details>
-                </div>
-              ))}
-            </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-expanded={showMap}
+            onClick={() => setShowMap(!showMap)}
+          >
+            {showMap
+              ? fleet.fa
+                ? "بستن نقشه"
+                : "Hide map"
+              : fleet.fa
+                ? "نمایش نقشه"
+                : "Show map"}
+          </Button>
+          {showMap && (
+            <canvas
+              ref={canvasRef}
+              className="w-[280px] h-[280px] max-w-full"
+            />
           )}
         </Card>
       </motion.div>
 
-      {addModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-          onClick={() => {
-            if (!autoInstalling) setAddModalOpen(false);
+      {connectNode && (
+        <Dialog.Root
+          open
+          onOpenChange={(v) => {
+            if (!v) setConnectNode(null);
           }}
         >
-          <div
-            className="w-full max-w-xl rounded-xl border border-[#6E6E6E]/35 bg-[#1D1D1D] p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-[#FDFDFD]">
-                <Plus className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
-                <span>{isFa ? "افزودن نود جدید" : "Add Edge Node"}</span>
-              </div>
-              <button
-                type="button"
-                disabled={autoInstalling}
-                onClick={() => setAddModalOpen(false)}
-                className="rounded-lg p-1 text-[#6E6E6E] hover:text-[#FDFDFD] cursor-pointer disabled:opacity-40"
+          <Dialog.Portal>
+            <Dialog.Backdrop className="fixed inset-0 z-[100] bg-black/70" />
+            <Dialog.Popup className="fixed z-[110] top-1/2 left-1/2 w-[min(94vw,42rem)] -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-[#242424] text-[#FDFDFD] border border-[#6E6E6E]/40 shadow-2xl overflow-hidden">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.97 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{ duration: 0.16, ease: EASE_OUT }}
+                className="flex flex-col max-h-[88dvh]"
               >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="inline-flex w-full items-center gap-1 rounded-lg border border-[#6E6E6E]/25 bg-[#161616] p-1">
-              {(
-                [
-                  { key: "auto", label: isFa ? "افزودن هوشمند با SSH" : "Smart Auto-Install", icon: Zap },
-                  { key: "manual", label: isFa ? "ثبت دستی" : "Manual", icon: Server },
-                ] as const
-              ).map((item) => {
-                const Icon = item.icon;
-                const active = addTab === item.key;
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    disabled={autoInstalling}
-                    onClick={() => {
-                      setAddTab(item.key);
-                      setInstallError(null);
-                    }}
-                    className="relative flex-1 flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer"
+                <div className="flex items-center justify-between px-5 py-4 border-b border-[#6E6E6E]/25 bg-[#161616]">
+                  <div>
+                    <Dialog.Title className="text-base font-semibold text-[#FDFDFD]">
+                      {fa
+                        ? `اتصال Agent به نود «${connectNode.name}»`
+                        : `Connect Agent To '${connectNode.name}'`}
+                    </Dialog.Title>
+                    <Dialog.Description className="text-xs text-[#FDFDFD]/65 mt-0.5">
+                      {fa
+                        ? "احراز هویت امن با کلید اختصاصی قفل‌شده روی همین نود، HTTPS اجباری و زنجیره لیز ۶۰ ثانیه‌ای."
+                        : "Authenticated via node-scoped read-only key, strict HTTPS, Ledger Pinning, and 60s Lease Chain."}
+                    </Dialog.Description>
+                  </div>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    onClick={() => setConnectNode(null)}
+                    aria-label={fa ? "بستن" : "Close"}
                   >
-                    {active && (
-                      <motion.div
-                        layoutId="add-node-tab-pill"
-                        transition={SPRING_RAIL}
-                        className="absolute inset-0 rounded-md bg-[#007BB5]"
+                    <X size={18} />
+                  </Button>
+                </div>
+
+                <div className="overflow-y-auto p-5 space-y-4 text-xs">
+                  <div className="rounded-xl border border-[#6E6E6E]/25 bg-[#161616] p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-[#FDFDFD]">
+                          {fa ? "۱. مدیریت کلید اختصاصی نود" : "1. Scoped Node Key Lifecycle"}
+                        </div>
+                        <div className="text-[11px] text-[#FDFDFD]/60 font-mono mt-0.5">
+                          edge:{connectNode.id} · Read Only
+                        </div>
+                      </div>
+                      {nodeEdgeKeys.length > 0 ? (
+                        <ConfirmAction
+                          label={fa ? "ابطال و تعویض کلید" : "Revoke & Rotate Key"}
+                          description={
+                            fa
+                              ? `${nodeEdgeKeys.length} کلید فعلی بلافاصله باطل و یک کلید جدید برای «${connectNode.name}» صادر می‌شود.`
+                              : `Immediately revoke ${nodeEdgeKeys.length} existing key(s) and issue a new key for '${connectNode.name}'.`
+                          }
+                          disabled={issuingKey}
+                          run={async () => {
+                            await rotateAgentKey(connectNode);
+                          }}
+                        />
+                      ) : (
+                        <Button
+                          size="sm"
+                          disabled={issuingKey}
+                          onClick={() => void rotateAgentKey(connectNode).catch(() => undefined)}
+                        >
+                          <KeyRound size={14} />
+                          {fa ? "ساخت کلید اختصاصی" : "Issue Node Key"}
+                        </Button>
+                      )}
+                    </div>
+                    {apiKeysQuery.isPending ? (
+                      <div className="text-[11px] text-[#FDFDFD]/55">
+                        {fa ? "در حال بررسی کلیدهای فعال…" : "Loading active keys…"}
+                      </div>
+                    ) : nodeEdgeKeys.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {nodeEdgeKeys.map((k) => (
+                          <div
+                            key={k.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#6E6E6E]/25 bg-[#242424] px-3 py-2"
+                          >
+                            <div className="space-y-0.5 min-w-0">
+                              <div dir="ltr" className="font-mono text-[11px] text-[#FDFDFD]">
+                                {k.key_prefix}…
+                              </div>
+                              <div className="font-mono text-[10px] text-[#FDFDFD]/55">
+                                {fa ? "ایجاد: " : "Created: "}
+                                {new Date(k.created_at).toLocaleString(fa ? "fa-IR" : "en")}
+                                {" · "}
+                                {fa ? "آخرین استفاده: " : "Last Used: "}
+                                {k.last_used_at
+                                  ? new Date(k.last_used_at).toLocaleString(fa ? "fa-IR" : "en")
+                                  : fa
+                                    ? "استفاده‌نشده"
+                                    : "Never Used"}
+                              </div>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="text-[#F08700]"
+                              disabled={revokingKeyId === k.id}
+                              onClick={() => void revokeEdgeKey(k.id)}
+                            >
+                              <Trash2 size={13} />
+                              {fa ? "ابطال" : "Revoke"}
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-[#FDFDFD]/55">
+                        {fa
+                          ? "هنوز کلیدی برای این نود صادر نشده است."
+                          : "No active key issued for this node yet."}
+                      </div>
+                    )}
+                    {issuedKey && (
+                      <CopyableField
+                        label="DIDVAN_API_KEY"
+                        value={issuedKey}
                       />
                     )}
-                    <Icon
-                      className={`relative z-10 h-3.5 w-3.5 ${active ? "text-[#FDFDFD]" : "text-[#6E6E6E]"}`}
-                      strokeWidth={1.75}
-                    />
-                    <span className={`relative z-10 ${active ? "text-[#FDFDFD]" : "text-[#FDFDFD]/75"}`}>
-                      {item.label}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {addTab === "auto" ? (
-              <form onSubmit={handleAutoInstall} className="space-y-3">
-                <p className="text-[11px] text-[#6E6E6E] leading-relaxed">
-                  {isFa
-                    ? "اطلاعات SSH سرور جدید را وارد کنید تا هسته زروان و ایجنت دیدبان به‌صورت خودکار نصب، کانفیگ و به این پنل متصل شوند. رمز SSH ذخیره نمی‌شود."
-                    : "Enter SSH credentials to automatically install Zurvan Core and Didvan Agent, connect back to this panel, and register the node. Your password is never stored."}
-                </p>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "نام نود" : "Node Name"}</label>
-                    <Input required value={name} onChange={(e) => setName(e.target.value)} placeholder="eu-de-02" />
                   </div>
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "آی‌پی یا دامنه سرور" : "Server IP / Hostname"}</label>
-                    <Input
-                      required
-                      value={address}
-                      onChange={(e) => setAddress(e.target.value)}
-                      placeholder="198.51.100.10"
-                      className="font-mono"
+
+                  <div className="space-y-2">
+                    <CopyableField
+                      label={fa ? "۲. دستور اجرای مستقیم didvan-agent" : "2. Direct didvan-agent Command"}
+                      value={`DIDVAN_CONTROLLER_URL="${window.location.origin}" DIDVAN_NODE_NAME="${connectNode.name}" DIDVAN_API_KEY="${issuedKey ?? "<PASTE_NODE_API_KEY>"}" DIDVAN_ZURVAN_API_URL="http://127.0.0.1:${connectNode.api_port}" DIDVAN_ZURVAN_TOKEN="<32_CHAR_CORE_TOKEN>" didvan-agent`}
                     />
                   </div>
-                </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "پورت SSH" : "SSH Port"}</label>
-                    <Input required value={sshPort} onChange={(e) => setSshPort(e.target.value)} className="font-mono" />
+                  <div className="space-y-2">
+                    <div className="font-semibold text-[#FDFDFD]">
+                      {fa ? "۳. متغیرهای محیطی Docker / Systemd" : "3. Docker / Systemd Environment"}
+                    </div>
+                    <pre
+                      dir="ltr"
+                      className="rounded-xl bg-[#161616] border border-[#6E6E6E]/25 p-3 font-mono text-[11px] text-[#FDFDFD]/90 overflow-x-auto select-all"
+                    >{`DIDVAN_CONTROLLER_URL=${window.location.origin}
+DIDVAN_NODE_NAME=${connectNode.name}
+DIDVAN_API_KEY=${issuedKey ?? "<PASTE_NODE_API_KEY>"}
+DIDVAN_ZURVAN_API_URL=http://127.0.0.1:${connectNode.api_port}
+DIDVAN_ZURVAN_TOKEN=<32_CHAR_CORE_TOKEN>
+DIDVAN_HEARTBEAT_SECS=15`}</pre>
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "نام کاربری" : "SSH User"}</label>
-                    <Input required value={sshUsername} onChange={(e) => setSshUsername(e.target.value)} className="font-mono" />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "پورت API هسته" : "API Port"}</label>
-                    <Input required value={apiPort} onChange={(e) => setApiPort(e.target.value)} className="font-mono" />
-                  </div>
                 </div>
 
-                <div className="space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "رمز عبور SSH" : "SSH Password"}</label>
-                  <Input
-                    required
-                    type="password"
-                    value={sshPassword}
-                    onChange={(e) => setSshPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="font-mono"
-                    autoComplete="new-password"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <AppSelect
-                    value={String(cityIdx)}
-                    onValueChange={(v) => setCityIdx(Number(v))}
-                    options={CITY_PRESETS.map((c, idx) => ({ value: String(idx), label: c.label }))}
-                  />
-                  <Input
-                    value={tags}
-                    onChange={(e) => setTags(e.target.value)}
-                    placeholder="EU-Edge, Exit"
-                  />
-                </div>
-
-                {installError && (
-                  <pre className="rounded-lg border border-[#F08700]/40 bg-[#F08700]/10 p-3 text-[11px] font-mono text-[#F08700] whitespace-pre-wrap max-h-40 overflow-y-auto">
-                    {installError}
-                  </pre>
-                )}
-
-                {installLog && !installError && (
-                  <pre className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3 text-[11px] font-mono text-emerald-300 whitespace-pre-wrap max-h-40 overflow-y-auto">
-                    {installLog}
-                  </pre>
-                )}
-
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={autoInstalling}
-                    onClick={() => setAddModalOpen(false)}
-                  >
-                    {isFa ? "بستن" : "Close"}
-                  </Button>
-                  <Button type="submit" size="sm" disabled={autoInstalling}>
-                    {autoInstalling ? (
-                      <>
-                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                        <span>{isFa ? "در حال نصب و اتصال..." : "Installing & Connecting..."}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Zap className="h-3.5 w-3.5" />
-                        <span>{isFa ? "نصب و اتصال خودکار" : "Install & Connect"}</span>
-                      </>
-                    )}
+                <div className="flex justify-end px-5 py-3 border-t border-[#6E6E6E]/25 bg-[#161616]">
+                  <Button size="sm" variant="secondary" onClick={() => setConnectNode(null)}>
+                    {fa ? "بستن" : "Done"}
                   </Button>
                 </div>
-              </form>
-            ) : (
-              <form onSubmit={handleRegister} className="space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <Input required value={name} onChange={(e) => setName(e.target.value)} placeholder="eu-fra-01" />
-                  <Input
-                    required
-                    value={address}
-                    onChange={(e) => setAddress(e.target.value)}
-                    placeholder={t("IP or Hostname")}
-                    className="font-mono"
-                  />
-                  <Input value={apiPort} onChange={(e) => setApiPort(e.target.value)} className="font-mono" />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <AppSelect
-                    value={String(cityIdx)}
-                    onValueChange={(v) => setCityIdx(Number(v))}
-                    options={CITY_PRESETS.map((c, idx) => ({ value: String(idx), label: c.label }))}
-                  />
-                  <Input
-                    value={tags}
-                    onChange={(e) => setTags(e.target.value)}
-                    placeholder="EU-Edge, Relay-Entry"
-                  />
-                </div>
-                <div className="pt-2 border-t border-[#6E6E6E]/25">
-                  <CopyableField
-                    label="Remote Agent Launch Command"
-                    value={`didvan-agent --controller-url ${window.location.origin} --node-name ${name || "eu-fra-01"}`}
-                  />
-                </div>
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <Button type="button" variant="secondary" size="sm" onClick={() => setAddModalOpen(false)}>
-                    {isFa ? "انصراف" : "Cancel"}
-                  </Button>
-                  <Button type="submit" size="sm">{t("Register Node")}</Button>
-                </div>
-              </form>
-            )}
-          </div>
-        </div>
+              </motion.div>
+            </Dialog.Popup>
+          </Dialog.Portal>
+        </Dialog.Root>
       )}
-
-      {tunnelModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-          onClick={() => setTunnelModalOpen(false)}
-        >
-          <div
-            className="w-full max-w-xl rounded-xl border border-[#6E6E6E]/35 bg-[#1D1D1D] p-5 space-y-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2 text-sm font-semibold text-[#FDFDFD]">
-                  <ArrowRightLeft className="h-4 w-4 text-[#F08700]" strokeWidth={1.75} />
-                  <span>{isFa ? "تانل هوشمند بین نودها" : "Smart Node-to-Node Tunneling"}</span>
-                </div>
-                <p className="text-xs text-[#6E6E6E] mt-0.5">
-                  {isFa
-                    ? "نود مبدا، مقصد و روش تانل را انتخاب کنید تا کانفیگ ساخته شود و اتصال تست شود"
-                    : "Choose source and destination nodes with a method to generate config and probe connectivity"}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTunnelModalOpen(false)}
-                className="rounded-lg p-1 text-[#6E6E6E] hover:text-[#FDFDFD] cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateTunnel} className="space-y-3.5">
-              {nodeList.length < 2 && (
-                <div className="rounded-lg border border-[#F08700]/35 bg-[#F08700]/10 px-3 py-2 text-xs text-[#F08700]">
-                  {isFa
-                    ? "برای ایجاد تانل حداقل به 2 نود متفاوت نیاز است."
-                    : "At least 2 different nodes are required to create a tunnel."}
-                </div>
-              )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "نود مبدا" : "Source Node"}</label>
-                  <select
-                    value={tunSourceId}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setTunSourceId(val);
-                      if (val && val === tunTargetId) setTunTargetId("");
-                    }}
-                    className="w-full h-9 rounded-lg bg-[#161616] border border-[#6E6E6E]/30 px-2.5 text-xs text-[#FDFDFD] focus:outline-none focus:border-[#007BB5]"
-                  >
-                    <option value="">{isFa ? "انتخاب نود مبدا..." : "Select source..."}</option>
-                    {nodeList
-                      .filter((n) => n.id !== tunTargetId)
-                      .map((n) => (
-                        <option key={n.id} value={n.id}>
-                          {n.name} {n.country_code ? `· ${n.country_code}` : ""}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "نود مقصد" : "Destination Node"}</label>
-                  <select
-                    value={tunTargetId}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setTunTargetId(val);
-                      if (val && val === tunSourceId) setTunSourceId("");
-                    }}
-                    className="w-full h-9 rounded-lg bg-[#161616] border border-[#6E6E6E]/30 px-2.5 text-xs text-[#FDFDFD] focus:outline-none focus:border-[#007BB5]"
-                  >
-                    <option value="">{isFa ? "انتخاب نود مقصد..." : "Select target..."}</option>
-                    {nodeList
-                      .filter((n) => n.id !== tunSourceId)
-                      .map((n) => (
-                        <option key={n.id} value={n.id}>
-                          {n.name} {n.country_code ? `· ${n.country_code}` : ""}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "روش تانل" : "Tunnel Method"}</label>
-                  <select
-                    value={tunMethod}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setTunMethod(next);
-                      if (next === "ctunnel") setTunTransport("game-udp");
-                      else if (next === "wattunnel") setTunTransport("icmp");
-                      else if (next === "backpack") setTunTransport("tcp");
-                    }}
-                    className="w-full h-9 rounded-lg bg-[#161616] border border-[#6E6E6E]/30 px-2.5 text-xs font-mono text-[#FDFDFD] focus:outline-none focus:border-[#007BB5]"
-                  >
-                    <option value="backhaul">Backhaul</option>
-                    <option value="backpack">BackPack</option>
-                    <option value="wattunnel">WatTunnel</option>
-                    <option value="ctunnel">C-Tunnel · Gaming</option>
-                    <option value="rathole">Rathole</option>
-                    <option value="gost">GOST</option>
-                    <option value="ssh_reverse">SSH Reverse</option>
-                    <option value="wireguard">WireGuard Mesh</option>
-                    <option value="haproxy">HAProxy L4 TCP</option>
-                  </select>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "ترنسپورت" : "Transport"}</label>
-                  <select
-                    value={tunTransport}
-                    onChange={(e) => setTunTransport(e.target.value)}
-                    className="w-full h-9 rounded-lg bg-[#161616] border border-[#6E6E6E]/30 px-2.5 text-xs font-mono text-[#FDFDFD] focus:outline-none focus:border-[#007BB5]"
-                  >
-                    <option value="tcp">TCP</option>
-                    <option value="tcpmux">TCPMux</option>
-                    <option value="ws">WebSocket</option>
-                    <option value="wss">WSS</option>
-                    <option value="tls">TLS</option>
-                    <option value="h2">HTTP/2</option>
-                    <option value="grpc">gRPC</option>
-                    <option value="udp">UDP</option>
-                    <option value="udpmux">UDPMux</option>
-                    <option value="udp-dns">UDP-DNS</option>
-                    <option value="udp-hop">UDP-Hop</option>
-                    <option value="icmp">ICMP</option>
-                    <option value="pck">PCK</option>
-                    <option value="faketcp">FakeTCP</option>
-                    <option value="stealth-tcp">Stealth TCP</option>
-                    <option value="stealth-ws">Stealth WS</option>
-                    <option value="awg">AmneziaWG</option>
-                    <option value="game-udp">Game UDP · DSCP EF</option>
-                    <option value="game-fec">Game FEC · XOR</option>
-                    <option value="game-dup">Game Dup</option>
-                    <option value="game-kcp">Game KCP · 5ms</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "پورت مبدا" : "Listen Port"}</label>
-                  <Input value={tunListenPort} onChange={(e) => setTunListenPort(e.target.value)} className="h-9 text-xs font-mono" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "پورت مقصد" : "Target Port"}</label>
-                  <Input value={tunTargetPort} onChange={(e) => setTunTargetPort(e.target.value)} className="h-9 text-xs font-mono" />
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <Button type="button" variant="secondary" size="sm" onClick={() => setTunnelModalOpen(false)}>
-                  {isFa ? "انصراف" : "Cancel"}
-                </Button>
-                <Button type="submit" size="sm" disabled={tunCreating || !tunSourceId || !tunTargetId || tunSourceId === tunTargetId}>
-                  {tunCreating
-                    ? isFa ? "در حال تست..." : "Testing..."
-                    : isFa ? "ساخت و تست تانل" : "Create & Test"}
-                </Button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {editingNode && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="w-full max-w-md rounded-xl border border-[#6E6E6E]/35 bg-[#1D1D1D] p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-[#FDFDFD]">
-                {isFa ? "ویرایش نود" : "Edit Node"}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setEditingNode(null)}
-                className="rounded-lg p-1 text-[#6E6E6E] hover:text-[#FDFDFD] cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <form onSubmit={handleSaveNode} className="space-y-3">
-              <div className="space-y-1">
-                <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "نام نود" : "Node Name"}</label>
-                <Input required value={editName} onChange={(e) => setEditName(e.target.value)} className="text-xs" />
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div className="col-span-2 space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "آدرس یا IP" : "Address / IP"}</label>
-                  <Input required value={editAddress} onChange={(e) => setEditAddress(e.target.value)} className="font-mono text-xs" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "پورت API" : "API Port"}</label>
-                  <Input required value={editPort} onChange={(e) => setEditPort(e.target.value)} className="font-mono text-xs" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div className="space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "کد کشور" : "Country Code"}</label>
-                  <Input value={editCountry} onChange={(e) => setEditCountry(e.target.value)} placeholder="DE" className="font-mono text-xs uppercase" />
-                </div>
-                <div className="col-span-2 space-y-1">
-                  <label className="text-[11px] text-[#FDFDFD]/70">{isFa ? "تگ‌ها" : "Tags"}</label>
-                  <Input value={editTags} onChange={(e) => setEditTags(e.target.value)} placeholder="EU-Edge, Exit" className="text-xs" />
-                </div>
-              </div>
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <Button type="button" variant="secondary" size="sm" onClick={() => setEditingNode(null)}>
-                  {isFa ? "انصراف" : "Cancel"}
-                </Button>
-                <Button type="submit" size="sm" disabled={editSaving}>
-                  {editSaving ? (isFa ? "در حال ذخیره..." : "Saving...") : (isFa ? "ذخیره تغییرات" : "Save Changes")}
-                </Button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
     </motion.div>
   );
 }

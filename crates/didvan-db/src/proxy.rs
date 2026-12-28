@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
 use didvan_shared::{
-    CertificateView, ConfigRevisionDetail, InboundGroupRecord, InboundRecord, OutboundRecord, RoutingRuleRecord,
-    RuleSetRecord, SubscriptionProfile, UpsertInboundGroupRequest, UpsertInboundRequest, UpsertOutboundRequest,
-    UpsertRoutingRuleRequest,
+    CertificateView, ConfigRevisionDetail, InboundGroupRecord, InboundRecord, OutboundRecord,
+    RoutingRuleRecord, RuleSetRecord, SubscriptionProfile, UpsertInboundGroupRequest,
+    UpsertInboundRequest, UpsertOutboundRequest, UpsertRoutingRuleRequest,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -11,12 +11,29 @@ use crate::{Database, DbError, parse_dt, parse_uuid};
 
 impl Database {
     pub async fn ensure_local_node(&self) -> Result<Uuid, DbError> {
-        let existing = sqlx::query("SELECT id FROM nodes WHERE is_local = 1 LIMIT 1")
-            .fetch_optional(self.pool())
-            .await?;
-        if let Some(row) = existing {
-            let id_str: String = row.try_get("id")?;
-            return parse_uuid(&id_str);
+        let mut conn = self.pool().acquire().await?;
+        if let Some(id) = Self::local_node_id(&mut conn).await? {
+            return Ok(id);
+        }
+        let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE").await?;
+        let id = Self::ensure_local_node_on(&mut tx).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    async fn local_node_id(conn: &mut sqlx::SqliteConnection) -> Result<Option<Uuid>, DbError> {
+        let id: Option<String> =
+            sqlx::query_scalar("SELECT id FROM nodes WHERE is_local = 1 LIMIT 1")
+                .fetch_optional(conn)
+                .await?;
+        id.as_deref().map(parse_uuid).transpose()
+    }
+
+    pub(crate) async fn ensure_local_node_on(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Uuid, DbError> {
+        if let Some(id) = Self::local_node_id(conn).await? {
+            return Ok(id);
         }
 
         let id = Uuid::new_v4();
@@ -27,7 +44,7 @@ impl Database {
         )
         .bind(id.to_string())
         .bind(&now)
-        .execute(self.pool())
+        .execute(&mut *conn)
         .await?;
 
         let direct_id = Uuid::new_v4();
@@ -40,7 +57,7 @@ impl Database {
         .bind(id.to_string())
         .bind(&now)
         .bind(block_id.to_string())
-        .execute(self.pool())
+        .execute(&mut *conn)
         .await?;
 
         Ok(id)
@@ -77,8 +94,8 @@ impl Database {
         row.as_ref().map(parse_inbound_row).transpose()
     }
 
-    pub async fn record_inbound_traffic_delta(
-        &self,
+    pub(crate) async fn record_inbound_traffic_delta(
+        conn: &mut sqlx::SqliteConnection,
         tag: &str,
         bytes_up: u64,
         bytes_down: u64,
@@ -93,7 +110,7 @@ impl Database {
         .bind(delta)
         .bind(&now_str)
         .bind(tag)
-        .execute(self.pool())
+        .execute(&mut *conn)
         .await?;
         if res.rows_affected() == 0 {
             return Ok(None);
@@ -103,7 +120,7 @@ impl Database {
         let up_i = i64::try_from(bytes_up).unwrap_or(i64::MAX);
         let down_i = i64::try_from(bytes_down).unwrap_or(i64::MAX);
         for (res_name, bucket) in [("hourly", &hour_bucket), ("daily", &day_bucket)] {
-            let _ = sqlx::query(
+            sqlx::query(
                 "INSERT INTO traffic_rollups (entity_type, entity_id, bucket_ts, resolution, bytes_up, bytes_down) \
                  VALUES ('inbound', ?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT(entity_type, entity_id, bucket_ts, resolution) DO UPDATE \
@@ -114,14 +131,14 @@ impl Database {
             .bind(res_name)
             .bind(up_i)
             .bind(down_i)
-            .execute(self.pool())
-            .await;
+            .execute(&mut *conn)
+            .await?;
         }
         let row = sqlx::query(
             "SELECT id, is_enabled, traffic_limit_bytes, traffic_used_bytes FROM inbounds WHERE tag = ?1 LIMIT 1",
         )
         .bind(tag)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *conn)
         .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -144,25 +161,34 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn has_port_conflict(&self, port: u16, exclude_id: Option<Uuid>) -> Result<bool, DbError> {
-        let row = if let Some(ex) = exclude_id {
-            sqlx::query("SELECT COUNT(*) as cnt FROM inbounds WHERE port = ?1 AND is_enabled = 1 AND id != ?2")
-                .bind(i64::from(port))
-                .bind(ex.to_string())
-                .fetch_one(self.pool())
-                .await?
-        } else {
-            sqlx::query("SELECT COUNT(*) as cnt FROM inbounds WHERE port = ?1 AND is_enabled = 1")
-                .bind(i64::from(port))
-                .fetch_one(self.pool())
-                .await?
-        };
-        let cnt: i64 = row.try_get("cnt")?;
-        Ok(cnt > 0)
+    pub async fn has_port_conflict(
+        &self,
+        port: u16,
+        exclude_id: Option<Uuid>,
+    ) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM inbounds WHERE is_enabled = 1 AND (?2 IS NULL OR id != ?2) \
+             AND (port = ?1 OR CASE WHEN json_valid(transport_json) THEN \
+             json_type(transport_json, '$.node_pair') = 'object' AND \
+             json_extract(transport_json, '$.download_settings.port') = ?1 ELSE 0 END))",
+        )
+        .bind(i64::from(port))
+        .bind(exclude_id.map(|id| id.to_string()))
+        .fetch_one(self.pool())
+        .await?)
     }
 
     pub async fn create_inbound(
         &self,
+        node_id: Uuid,
+        req: &UpsertInboundRequest,
+    ) -> Result<InboundRecord, DbError> {
+        let mut conn = self.pool().acquire().await?;
+        Self::create_inbound_on(&mut conn, node_id, req).await
+    }
+
+    pub(crate) async fn create_inbound_on(
+        conn: &mut sqlx::SqliteConnection,
         node_id: Uuid,
         req: &UpsertInboundRequest,
     ) -> Result<InboundRecord, DbError> {
@@ -209,7 +235,7 @@ impl Database {
         .bind(i64::from(req.allow_all_users))
         .bind(i64::from(req.is_enabled))
         .bind(&now_str)
-        .execute(self.pool())
+        .execute(&mut *conn)
         .await?;
 
         Ok(InboundRecord {
@@ -275,7 +301,12 @@ impl Database {
         .bind(req.listen.trim())
         .bind(i64::from(req.port))
         .bind(req.share_address_strategy.trim())
-        .bind(req.share_host_override.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .bind(
+            req.share_host_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
         .bind(i64::from(req.sub_sort_order))
         .bind(req.traffic_limit_bytes)
         .bind(req.traffic_reset_strategy.trim())
@@ -308,7 +339,7 @@ impl Database {
 
     pub async fn list_outbounds(&self) -> Result<Vec<OutboundRecord>, DbError> {
         let rows = sqlx::query(
-            "SELECT id, node_id, tag, protocol, settings_json, is_default, created_at, updated_at \
+            "SELECT id, node_id, node_ids_json, tag, protocol, settings_json, is_default, created_at, updated_at \
              FROM outbounds ORDER BY is_default DESC, created_at ASC",
         )
         .fetch_all(self.pool())
@@ -324,18 +355,20 @@ impl Database {
         let id = Uuid::new_v4();
         let now = Utc::now();
         let now_str = now.to_rfc3339();
+        let node_ids_json = serde_json::to_string(&req.node_ids)
+            .map_err(|e| DbError::InvalidData(e.to_string()))?;
         if req.is_default {
-            sqlx::query("UPDATE outbounds SET is_default = 0 WHERE node_id = ?1")
-                .bind(node_id.to_string())
+            sqlx::query("UPDATE outbounds SET is_default = 0")
                 .execute(self.pool())
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO outbounds (id, node_id, tag, protocol, settings_json, is_default, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            "INSERT INTO outbounds (id, node_id, node_ids_json, tag, protocol, settings_json, is_default, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
         )
         .bind(id.to_string())
         .bind(node_id.to_string())
+        .bind(&node_ids_json)
         .bind(req.tag.trim())
         .bind(req.protocol.trim())
         .bind(&req.settings_json)
@@ -347,6 +380,7 @@ impl Database {
         Ok(OutboundRecord {
             id,
             node_id,
+            node_ids: req.node_ids.clone(),
             tag: req.tag.trim().to_owned(),
             protocol: req.protocol.trim().to_owned(),
             settings_json: req.settings_json.clone(),
@@ -354,6 +388,60 @@ impl Database {
             created_at: now,
             updated_at: now,
         })
+    }
+
+    pub async fn update_outbound(
+        &self,
+        id: Uuid,
+        req: &UpsertOutboundRequest,
+    ) -> Result<Option<OutboundRecord>, DbError> {
+        let existing = sqlx::query(
+            "SELECT id, node_id, node_ids_json, tag, protocol, settings_json, is_default, created_at, updated_at \
+             FROM outbounds WHERE id = ?1",
+        )
+        .bind(id.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = existing else {
+            return Ok(None);
+        };
+        let current = parse_outbound_row(&row)?;
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let node_ids_json = serde_json::to_string(&req.node_ids)
+            .map_err(|e| DbError::InvalidData(e.to_string()))?;
+        if req.is_default {
+            sqlx::query("UPDATE outbounds SET is_default = 0 WHERE id != ?1")
+                .bind(id.to_string())
+                .execute(self.pool())
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE outbounds \
+             SET node_ids_json = ?2, tag = ?3, protocol = ?4, settings_json = ?5, is_default = ?6, updated_at = ?7 \
+             WHERE id = ?1",
+        )
+        .bind(id.to_string())
+        .bind(&node_ids_json)
+        .bind(req.tag.trim())
+        .bind(req.protocol.trim())
+        .bind(&req.settings_json)
+        .bind(i64::from(req.is_default))
+        .bind(&now_str)
+        .execute(self.pool())
+        .await?;
+
+        Ok(Some(OutboundRecord {
+            id,
+            node_id: current.node_id,
+            node_ids: req.node_ids.clone(),
+            tag: req.tag.trim().to_owned(),
+            protocol: req.protocol.trim().to_owned(),
+            settings_json: req.settings_json.clone(),
+            is_default: req.is_default,
+            created_at: current.created_at,
+            updated_at: now,
+        }))
     }
 
     pub async fn delete_outbound(&self, id: Uuid) -> Result<bool, DbError> {
@@ -476,7 +564,7 @@ impl Database {
 
     pub async fn list_routing_rules(&self) -> Result<Vec<RoutingRuleRecord>, DbError> {
         let rows = sqlx::query(
-            "SELECT id, node_id, priority, name, match_json, outbound_tag, is_enabled, created_at \
+            "SELECT id, node_id, node_ids_json, priority, name, match_json, outbound_tag, is_enabled, created_at \
              FROM routing_rules ORDER BY priority ASC, created_at ASC",
         )
         .fetch_all(self.pool())
@@ -491,12 +579,15 @@ impl Database {
     ) -> Result<RoutingRuleRecord, DbError> {
         let id = Uuid::new_v4();
         let now = Utc::now();
+        let node_ids_json = serde_json::to_string(&req.node_ids)
+            .map_err(|e| DbError::InvalidData(e.to_string()))?;
         sqlx::query(
-            "INSERT INTO routing_rules (id, node_id, priority, name, match_json, outbound_tag, is_enabled, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO routing_rules (id, node_id, node_ids_json, priority, name, match_json, outbound_tag, is_enabled, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(id.to_string())
         .bind(node_id.to_string())
+        .bind(&node_ids_json)
         .bind(i64::from(req.priority))
         .bind(req.name.trim())
         .bind(&req.match_json)
@@ -509,6 +600,7 @@ impl Database {
         Ok(RoutingRuleRecord {
             id,
             node_id,
+            node_ids: req.node_ids.clone(),
             priority: req.priority,
             name: req.name.trim().to_owned(),
             match_json: req.match_json.clone(),
@@ -516,6 +608,52 @@ impl Database {
             is_enabled: req.is_enabled,
             created_at: now,
         })
+    }
+
+    pub async fn update_routing_rule(
+        &self,
+        id: Uuid,
+        req: &UpsertRoutingRuleRequest,
+    ) -> Result<Option<RoutingRuleRecord>, DbError> {
+        let existing = sqlx::query(
+            "SELECT id, node_id, node_ids_json, priority, name, match_json, outbound_tag, is_enabled, created_at \
+             FROM routing_rules WHERE id = ?1",
+        )
+        .bind(id.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = existing else {
+            return Ok(None);
+        };
+        let current = parse_routing_rule_row(&row)?;
+        let node_ids_json = serde_json::to_string(&req.node_ids)
+            .map_err(|e| DbError::InvalidData(e.to_string()))?;
+        sqlx::query(
+            "UPDATE routing_rules \
+             SET node_ids_json = ?2, priority = ?3, name = ?4, match_json = ?5, outbound_tag = ?6, is_enabled = ?7 \
+             WHERE id = ?1",
+        )
+        .bind(id.to_string())
+        .bind(&node_ids_json)
+        .bind(i64::from(req.priority))
+        .bind(req.name.trim())
+        .bind(&req.match_json)
+        .bind(req.outbound_tag.trim())
+        .bind(i64::from(req.is_enabled))
+        .execute(self.pool())
+        .await?;
+
+        Ok(Some(RoutingRuleRecord {
+            id,
+            node_id: current.node_id,
+            node_ids: req.node_ids.clone(),
+            priority: req.priority,
+            name: req.name.trim().to_owned(),
+            match_json: req.match_json.clone(),
+            outbound_tag: req.outbound_tag.trim().to_owned(),
+            is_enabled: req.is_enabled,
+            created_at: current.created_at,
+        }))
     }
 
     pub async fn delete_routing_rule(&self, id: Uuid) -> Result<bool, DbError> {
@@ -526,7 +664,10 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn get_config_revision(&self, id: i64) -> Result<Option<ConfigRevisionDetail>, DbError> {
+    pub async fn get_config_revision(
+        &self,
+        id: i64,
+    ) -> Result<Option<ConfigRevisionDetail>, DbError> {
         let row = sqlx::query(
             "SELECT id, generation, summary, config_toml, author_admin_id, created_at \
              FROM config_revisions WHERE id = ?1",
@@ -629,7 +770,7 @@ impl Database {
 
     pub async fn list_inbound_groups(&self) -> Result<Vec<InboundGroupRecord>, DbError> {
         let rows = sqlx::query(
-            "SELECT id, name, description, created_at, updated_at              FROM inbound_groups ORDER BY name ASC",
+            "SELECT id, name, description, created_at, updated_at, is_disabled              FROM inbound_groups ORDER BY name ASC",
         )
         .fetch_all(self.pool())
         .await?;
@@ -655,7 +796,10 @@ impl Database {
             let group_id: String = mr.try_get("group_id")?;
             let inbound_id_str: String = mr.try_get("inbound_id")?;
             let inbound_id = parse_uuid(&inbound_id_str)?;
-            members_by_group.entry(group_id).or_default().push(inbound_id);
+            members_by_group
+                .entry(group_id)
+                .or_default()
+                .push(inbound_id);
         }
 
         let mut users_by_group: std::collections::HashMap<String, (Vec<Uuid>, i64)> =
@@ -664,7 +808,9 @@ impl Database {
             let group_id: String = ur.try_get("group_id")?;
             let user_id_str: String = ur.try_get("user_id")?;
             let traffic: i64 = ur.try_get("traffic_used_bytes")?;
-            let entry = users_by_group.entry(group_id).or_insert_with(|| (Vec::new(), 0));
+            let entry = users_by_group
+                .entry(group_id)
+                .or_insert_with(|| (Vec::new(), 0));
             entry.0.push(parse_uuid(&user_id_str)?);
             entry.1 += traffic;
         }
@@ -681,6 +827,7 @@ impl Database {
                 id: parse_uuid(&id_str)?,
                 name: row.try_get("name")?,
                 description: row.try_get("description")?,
+                is_disabled: row.try_get("is_disabled")?,
                 inbound_ids,
                 user_ids,
                 user_count,
@@ -704,12 +851,13 @@ impl Database {
 
         let mut tx = self.pool().begin().await?;
         sqlx::query(
-            "INSERT INTO inbound_groups (id, name, description, created_at, updated_at)              VALUES (?1, ?2, ?3, ?4, ?4)",
+            "INSERT INTO inbound_groups (id, name, description, created_at, updated_at, is_disabled)              VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
         )
         .bind(id.to_string())
         .bind(&name)
         .bind(&description)
         .bind(&now_str)
+        .bind(req.is_disabled.unwrap_or(false))
         .execute(&mut *tx)
         .await?;
 
@@ -732,6 +880,7 @@ impl Database {
             id,
             name,
             description,
+            is_disabled: req.is_disabled.unwrap_or(false),
             inbound_ids: unique_ids,
             user_ids: Vec::new(),
             user_count: 0,
@@ -746,12 +895,11 @@ impl Database {
         id: Uuid,
         req: &UpsertInboundGroupRequest,
     ) -> Result<Option<InboundGroupRecord>, DbError> {
-        let existing = sqlx::query(
-            "SELECT created_at FROM inbound_groups WHERE id = ?1",
-        )
-        .bind(id.to_string())
-        .fetch_optional(self.pool())
-        .await?;
+        let existing =
+            sqlx::query("SELECT created_at, is_disabled FROM inbound_groups WHERE id = ?1")
+                .bind(id.to_string())
+                .fetch_optional(self.pool())
+                .await?;
         let Some(row) = existing else {
             return Ok(None);
         };
@@ -764,12 +912,13 @@ impl Database {
 
         let mut tx = self.pool().begin().await?;
         sqlx::query(
-            "UPDATE inbound_groups SET name = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
+            "UPDATE inbound_groups SET name = ?1, description = ?2, updated_at = ?3, is_disabled = ?5 WHERE id = ?4",
         )
         .bind(&name)
         .bind(&description)
         .bind(&now_str)
         .bind(id.to_string())
+        .bind(req.is_disabled.unwrap_or(row.try_get("is_disabled")?))
         .execute(&mut *tx)
         .await?;
 
@@ -797,6 +946,7 @@ impl Database {
             id,
             name,
             description,
+            is_disabled: req.is_disabled.unwrap_or(row.try_get("is_disabled")?),
             inbound_ids: unique_ids,
             user_ids: Vec::new(),
             user_count: 0,
@@ -814,7 +964,6 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 }
-
 
 fn parse_inbound_row(row: &sqlx::sqlite::SqliteRow) -> Result<InboundRecord, DbError> {
     let id_str: String = row.try_get("id")?;
@@ -867,9 +1016,16 @@ fn parse_inbound_row(row: &sqlx::sqlite::SqliteRow) -> Result<InboundRecord, DbE
     })
 }
 
+fn parse_node_ids_json(raw: &str) -> Vec<Uuid> {
+    serde_json::from_str::<Vec<Uuid>>(raw).unwrap_or_default()
+}
+
 fn parse_outbound_row(row: &sqlx::sqlite::SqliteRow) -> Result<OutboundRecord, DbError> {
     let id_str: String = row.try_get("id")?;
     let node_str: String = row.try_get("node_id")?;
+    let node_ids_raw: String = row
+        .try_get("node_ids_json")
+        .unwrap_or_else(|_| "[]".to_owned());
     let default_i: i64 = row.try_get("is_default")?;
     let created_str: String = row.try_get("created_at")?;
     let updated_str: String = row.try_get("updated_at")?;
@@ -877,6 +1033,7 @@ fn parse_outbound_row(row: &sqlx::sqlite::SqliteRow) -> Result<OutboundRecord, D
     Ok(OutboundRecord {
         id: parse_uuid(&id_str)?,
         node_id: parse_uuid(&node_str)?,
+        node_ids: parse_node_ids_json(&node_ids_raw),
         tag: row.try_get("tag")?,
         protocol: row.try_get("protocol")?,
         settings_json: row.try_get("settings_json")?,
@@ -921,6 +1078,9 @@ fn parse_rule_set_row(row: &sqlx::sqlite::SqliteRow) -> Result<RuleSetRecord, Db
 fn parse_routing_rule_row(row: &sqlx::sqlite::SqliteRow) -> Result<RoutingRuleRecord, DbError> {
     let id_str: String = row.try_get("id")?;
     let node_str: String = row.try_get("node_id")?;
+    let node_ids_raw: String = row
+        .try_get("node_ids_json")
+        .unwrap_or_else(|_| "[]".to_owned());
     let prio_i: i64 = row.try_get("priority")?;
     let enabled_i: i64 = row.try_get("is_enabled")?;
     let created_str: String = row.try_get("created_at")?;
@@ -928,6 +1088,7 @@ fn parse_routing_rule_row(row: &sqlx::sqlite::SqliteRow) -> Result<RoutingRuleRe
     Ok(RoutingRuleRecord {
         id: parse_uuid(&id_str)?,
         node_id: parse_uuid(&node_str)?,
+        node_ids: parse_node_ids_json(&node_ids_raw),
         priority: i32::try_from(prio_i).unwrap_or(100),
         name: row.try_get("name")?,
         match_json: row.try_get("match_json")?,
@@ -955,4 +1116,29 @@ fn parse_sub_row(row: &sqlx::sqlite::SqliteRow) -> Result<SubscriptionProfile, D
         sub_token: row.try_get("sub_token")?,
         created_at: parse_dt(&created_str)?,
     })
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn split_download_port_is_reserved_while_enabled() -> Result<(), DbError> {
+        let db = Database::connect("sqlite::memory:").await?;
+        let node = db.ensure_local_node().await?;
+        let mut req = UpsertInboundRequest {
+            tag: "paired".to_owned(),
+            transport_json: r#"{"type":"xhttp","node_pair":{},"download_settings":{"port":8443}}"#
+                .to_owned(),
+            ..Default::default()
+        };
+        let ib = db.create_inbound(node, &req).await?;
+        assert!(db.has_port_conflict(443, None).await?);
+        assert!(db.has_port_conflict(8443, None).await?);
+        assert!(!db.has_port_conflict(8443, Some(ib.id)).await?);
+        req.is_enabled = false;
+        db.update_inbound(ib.id, &req).await?;
+        assert!(!db.has_port_conflict(8443, None).await?);
+        Ok(())
+    }
 }

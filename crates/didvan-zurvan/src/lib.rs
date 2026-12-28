@@ -16,6 +16,10 @@ pub struct ZurvanBridge {
     pub cli: ZurvanCli,
 }
 
+pub fn external_core() -> bool {
+    std::env::var("DIDVAN_EXTERNAL_CORE").as_deref() == Ok("1")
+}
+
 impl ZurvanBridge {
     pub fn new(
         binary_path: impl Into<String>,
@@ -39,7 +43,15 @@ impl ZurvanBridge {
         let snap = self.supervisor.snapshot().await;
         let health = self.api.health().await.ok();
         ZurvanStatusResponse {
-            supervisor_state: snap.state,
+            supervisor_state: if external_core() {
+                if health.is_some() {
+                    didvan_shared::SupervisorState::Running
+                } else {
+                    didvan_shared::SupervisorState::Stopped
+                }
+            } else {
+                snap.state
+            },
             binary_path: self.supervisor.binary_path().to_owned(),
             config_path: self.supervisor.config_path().to_owned(),
             api_url: self.api.base_url().to_owned(),
@@ -66,7 +78,10 @@ mod tests {
             tx,
         )?;
         let status = bridge.status().await;
-        assert_eq!(status.supervisor_state, didvan_shared::SupervisorState::NotInstalled);
+        assert_eq!(
+            status.supervisor_state,
+            didvan_shared::SupervisorState::NotInstalled
+        );
         assert!(status.health.is_none());
         Ok(())
     }

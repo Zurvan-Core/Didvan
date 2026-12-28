@@ -114,7 +114,9 @@ pub fn derive_live_credential(
                 sub_token.to_owned()
             }
         }
-        "wire-guard" => crate::wg::derive_wg_client_profile(user_id, sub_token, inbound_tag).public_key,
+        "wire-guard" => {
+            crate::wg::derive_wg_client_profile(user_id, sub_token, inbound_tag).public_key
+        }
         _ => sub_token.to_owned(),
     }
 }
@@ -137,7 +139,11 @@ pub fn synthesize_zurvan_toml(
     let _ = writeln!(out, "format = \"pretty\"\n");
 
     let _ = writeln!(out, "[api]");
-    let _ = writeln!(out, "rest_listen = \"{}\"", escape_toml(extract_rest_listen(api_url)));
+    let _ = writeln!(
+        out,
+        "rest_listen = \"{}\"",
+        escape_toml(extract_rest_listen(api_url))
+    );
     if let Some(secret) = api_secret.filter(|s| !s.is_empty()) {
         let _ = writeln!(out, "secret = \"{}\"", escape_toml(secret));
     }
@@ -159,7 +165,7 @@ pub fn synthesize_zurvan_toml(
         let _ = writeln!(out, "\n[[outbounds]]");
         let _ = writeln!(out, "tag = \"{}\"", escape_toml(&ob.tag));
         let _ = writeln!(out, "type = \"{}\"", escape_toml(&ob.protocol));
-        append_json_kv(&mut out, &ob.settings_json);
+        append_json_table(&mut out, "outbounds", &ob.settings_json);
     }
 
     let default_tag = outbounds
@@ -243,6 +249,9 @@ pub fn is_user_allowed_on_inbound(
         b.enabled
     } else {
         ib.allow_all_users
+            && !bindings
+                .iter()
+                .any(|b| b.user_id == user_id && b.worker && b.enabled)
     }
 }
 
@@ -251,11 +260,31 @@ pub fn matching_users<'a>(
     users: &'a [UserRecord],
     bindings: &[UserInboundBinding],
 ) -> Vec<&'a UserRecord> {
+    if serde_json::from_str::<Value>(&ib.transport_json)
+        .is_ok_and(|v| v["type"] == "xhttp-pair" && v["role"] == "download")
+    {
+        return Vec::new();
+    }
+    let mut access = std::collections::HashMap::new();
+    let mut workers = std::collections::HashSet::new();
+    for binding in bindings {
+        if binding.inbound_id == ib.id {
+            access.entry(binding.user_id).or_insert(binding.enabled);
+        }
+        if ib.allow_all_users && binding.worker && binding.enabled {
+            workers.insert(binding.user_id);
+        }
+    }
     users
         .iter()
         .filter(|u| {
             matches!(u.status.as_str(), "active" | "on_hold")
-                && is_user_allowed_on_inbound(ib, u.id, bindings)
+                && u.expire_at.is_none_or(|t| t > chrono::Utc::now())
+                && (u.traffic_limit_bytes == 0 || u.traffic_used_bytes < u.traffic_limit_bytes)
+                && access
+                    .get(&u.id)
+                    .copied()
+                    .unwrap_or_else(|| ib.allow_all_users && !workers.contains(&u.id))
         })
         .collect()
 }
@@ -301,9 +330,6 @@ fn write_inbound_section(
             for u in &active_users {
                 entries.push(format_vless_user(&u.username, &u.id.to_string(), flow));
             }
-            if entries.is_empty() {
-                entries.push(format_vless_user("default", &ib.id.to_string(), flow));
-            }
             let _ = writeln!(out, "users = [{}]", entries.join(", "));
         }
         "vmess" => {
@@ -339,7 +365,8 @@ fn write_inbound_section(
             let _ = writeln!(out, "password = \"{}\"", escape_toml(server_pw));
             let mut entries = Vec::new();
             for u in &active_users {
-                let cred = derive_live_credential("shadowsocks", &settings, &ib.tag, u.id, &u.sub_token);
+                let cred =
+                    derive_live_credential("shadowsocks", &settings, &ib.tag, u.id, &u.sub_token);
                 entries.push(format_password_user(&u.username, &cred));
             }
             if !entries.is_empty() {
@@ -364,8 +391,8 @@ fn write_inbound_section(
                 entries.push(format_password_user("default", &ib.id.to_string()));
             }
             let _ = writeln!(out, "users = [{}]", entries.join(", "));
-            if let Some(mport) = json_str(&settings, "port_hopping")
-                .or_else(|| json_str(&settings, "ports"))
+            if let Some(mport) =
+                json_str(&settings, "port_hopping").or_else(|| json_str(&settings, "ports"))
             {
                 let _ = writeln!(out, "ports = \"{}\"", escape_toml(mport));
             }
@@ -377,8 +404,8 @@ fn write_inbound_section(
             }
         }
         "hysteria1" => {
-            if let Some(auth) = json_str(&settings, "auth_str")
-                .or_else(|| json_str(&settings, "password"))
+            if let Some(auth) =
+                json_str(&settings, "auth_str").or_else(|| json_str(&settings, "password"))
             {
                 let _ = writeln!(out, "auth_str = \"{}\"", escape_toml(auth));
             }
@@ -398,7 +425,11 @@ fn write_inbound_section(
                 entries.push(format_tuic_user("default", uuid, pw));
             }
             for u in &active_users {
-                entries.push(format_tuic_user(&u.username, &u.id.to_string(), &u.sub_token));
+                entries.push(format_tuic_user(
+                    &u.username,
+                    &u.id.to_string(),
+                    &u.sub_token,
+                ));
             }
             if entries.is_empty() {
                 let pw = json_str(&settings, "password").unwrap_or("didvan-tuic");
@@ -574,9 +605,13 @@ fn write_inbound_section(
             | "masque"
             | "dns-tunnel"
     ) {
-        let force_tls = matches!(proto, "hysteria2" | "hysteria1" | "tuic" | "any-tls" | "naive" | "masque");
-        let is_grpc = json_str(&tr, "type").is_some_and(|t| t.eq_ignore_ascii_case("grpc"));
-        write_tls_section(out, &tls, force_tls, is_grpc);
+        let force_tls = matches!(
+            proto,
+            "hysteria2" | "hysteria1" | "tuic" | "any-tls" | "naive" | "masque"
+        );
+        let needs_h2 = json_str(&tr, "type")
+            .is_some_and(|t| matches!(t, "grpc" | "xhttp" | "splithttp" | "xhttp-pair"));
+        write_tls_section(out, &tls, force_tls, needs_h2);
     }
 
     if matches!(proto, "vless" | "vmess" | "trojan") {
@@ -598,10 +633,7 @@ fn write_sockopt_section(out: &mut String, sockopt_json: &str, tr: &Value) {
             .get("accept_proxy_protocol")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    let has_fields = accept_pp
-        || sock
-            .as_object()
-            .is_some_and(|m| !m.is_empty());
+    let has_fields = accept_pp || sock.as_object().is_some_and(|m| !m.is_empty());
     if !has_fields {
         return;
     }
@@ -763,7 +795,7 @@ fn format_tuic_user(name: &str, uuid: &str, password: &str) -> String {
     )
 }
 
-fn write_tls_section(out: &mut String, tls: &Value, force_tls: bool, is_grpc: bool) {
+fn write_tls_section(out: &mut String, tls: &Value, force_tls: bool, needs_h2: bool) {
     let sec = json_str(tls, "security").unwrap_or("");
     let enabled = force_tls
         || tls
@@ -827,7 +859,7 @@ fn write_tls_section(out: &mut String, tls: &Value, force_tls: bool, is_grpc: bo
             let _ = writeln!(out, "key_path = \"{}\"", escape_toml(key));
         }
         let mut alpn = parse_csv_or_array(tls, "alpn", "alpn");
-        if is_grpc && !alpn.iter().any(|a| a.eq_ignore_ascii_case("h2")) {
+        if needs_h2 && !alpn.iter().any(|a| a.eq_ignore_ascii_case("h2")) {
             alpn.insert(0, "h2".to_owned());
         }
         if !alpn.is_empty() {
@@ -854,6 +886,14 @@ fn write_transport_section(out: &mut String, tr: &Value) {
                 let _ = writeln!(out, "host = \"{}\"", escape_toml(h));
             }
         }
+        "worker-ws" => {
+            let _ = writeln!(out, "[inbounds.transport]");
+            let _ = writeln!(out, "type = \"worker-ws\"");
+            for field in ["path", "host"] {
+                let value = json_str(tr, field).unwrap_or_default();
+                let _ = writeln!(out, "{field} = \"{}\"", escape_toml(value));
+            }
+        }
         "ws" => {
             let _ = writeln!(out, "[inbounds.transport]");
             let _ = writeln!(out, "type = \"ws\"");
@@ -872,7 +912,9 @@ fn write_transport_section(out: &mut String, tr: &Value) {
         "grpc" => {
             let _ = writeln!(out, "[inbounds.transport]");
             let _ = writeln!(out, "type = \"grpc\"");
-            let raw_svc = json_str(tr, "service_name").unwrap_or("grpc").trim_start_matches('/');
+            let raw_svc = json_str(tr, "service_name")
+                .unwrap_or("grpc")
+                .trim_start_matches('/');
             let svc = if raw_svc.is_empty() { "grpc" } else { raw_svc };
             let _ = writeln!(out, "service_name = \"{}\"", escape_toml(svc));
         }
@@ -883,6 +925,40 @@ fn write_transport_section(out: &mut String, tr: &Value) {
             let _ = writeln!(out, "path = \"{}\"", escape_toml(path));
             if let Some(h) = json_str(tr, "host") {
                 let _ = writeln!(out, "host = \"{}\"", escape_toml(h));
+            }
+        }
+        "xhttp-pair" => {
+            let _ = writeln!(out, "[inbounds.transport]");
+            for k in ["type", "role", "path", "token"] {
+                let _ = writeln!(
+                    out,
+                    "{k} = \"{}\"",
+                    escape_toml(json_str(tr, k).unwrap_or_default())
+                );
+            }
+            if tr["role"] == "download" {
+                let peer = &tr["owner"];
+                let _ = writeln!(out, "[inbounds.transport.peer]");
+                let _ = writeln!(
+                    out,
+                    "server = {}\nserver_port = {}",
+                    peer["server"], peer["port"]
+                );
+                if let Some(path) = peer.get("path") {
+                    let _ = writeln!(out, "path = {path}");
+                }
+                let _ = writeln!(
+                    out,
+                    "[inbounds.transport.peer.tls]\nenabled = true\nserver_name = {}\nalpn = [\"h2\"]",
+                    peer["server_name"]
+                );
+                if peer["public_key"].is_string() {
+                    let _ = writeln!(
+                        out,
+                        "[inbounds.transport.peer.tls.reality]\nenabled = true\npublic_key = {}\nshort_id = {}",
+                        peer["public_key"], peer["short_id"]
+                    );
+                }
             }
         }
         "xhttp" | "splithttp" => {
@@ -899,12 +975,7 @@ fn write_transport_section(out: &mut String, tr: &Value) {
             if let Some(max_post) = tr.get("sc_max_each_post_bytes").and_then(Value::as_u64) {
                 let _ = writeln!(out, "sc_max_each_post_bytes = {max_post}");
             }
-            if let Some(xmux) = tr.get("xmux").and_then(Value::as_object)
-                && !xmux.is_empty()
-            {
-                let _ = writeln!(out, "[inbounds.transport.xmux]");
-                append_map_kv(out, xmux);
-            }
+            crate::share_uri::write_xhttp_tuning(out, "inbounds.transport", tr);
         }
         "mkcp" | "kcp" => {
             let _ = writeln!(out, "[inbounds.transport]");
@@ -921,7 +992,11 @@ fn write_transport_section(out: &mut String, tr: &Value) {
             if let Some(down) = tr.get("downlink_capacity_mbps").and_then(Value::as_u64) {
                 let _ = writeln!(out, "downlink_capacity_mbps = {down}");
             }
-            if tr.get("congestion").and_then(Value::as_bool).unwrap_or(false) {
+            if tr
+                .get("congestion")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 let _ = writeln!(out, "congestion = true");
             }
             if let Some(seed) = json_str(tr, "seed") {
@@ -984,11 +1059,32 @@ pub fn parse_csv_or_array(val: &Value, array_key: &str, single_key: &str) -> Vec
 }
 
 pub fn json_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
-    val.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+    val.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 pub fn escape_toml(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn append_json_table(out: &mut String, prefix: &str, raw: &str) {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+        append_map_with_subtables(out, prefix, &map);
+    }
+}
+
+fn append_map_with_subtables(out: &mut String, prefix: &str, map: &serde_json::Map<String, Value>) {
+    append_map_kv(out, map);
+    for (k, v) in map {
+        if let Value::Object(child) = v
+            && !child.is_empty()
+        {
+            let nested = format!("{prefix}.{k}");
+            let _ = writeln!(out, "[{nested}]");
+            append_map_with_subtables(out, &nested, child);
+        }
+    }
 }
 
 fn append_json_kv(out: &mut String, raw: &str) {
@@ -1024,5 +1120,28 @@ fn append_map_kv(out: &mut String, map: &serde_json::Map<String, Value>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::write_transport_section;
+    use serde_json::json;
+
+    #[test]
+    fn shared_split_listener_normalizes_client_tuning() {
+        let mut text = String::new();
+        write_transport_section(
+            &mut text,
+            &json!({
+                "type":"xhttp","path":"/upload","mode":"stream-up",
+                "xmux":{"maxConnections":1,"cMaxReuseTimes":"32-64"},
+                "xPaddingBytes":"150-900","download_settings":{"server":"192.0.2.2"}
+            }),
+        );
+        assert!(text.contains("x_padding_bytes = \"150-900\""));
+        assert!(text.contains("max_connections = 1"));
+        assert!(text.contains("c_max_reuse_times = \"32-64\""));
+        assert!(!text.contains("192.0.2.2"));
     }
 }

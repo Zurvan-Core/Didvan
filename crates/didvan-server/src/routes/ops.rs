@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::{Duration as StdDuration, Instant};
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration, Utc};
 use didvan_shared::{
@@ -15,8 +15,8 @@ use didvan_shared::{
     CreateNotificationChannelRequest, CreatePlanPresetRequest, CreateUserRequest,
     FirewallApplyResponse, FirewallBanRecord, NftablesPreviewResponse, NodeRecord,
     NotificationChannelView, PlanPresetRecord, ResellerQuotaView, RouteTraceRequest,
-    RouteTraceResponse, TrafficRollupPoint, TrafficSummaryResponse, UpdateUserRequest, UpsertResellerQuotaRequest,
-    UserRecord,
+    RouteTraceResponse, TrafficRollupPoint, TrafficSummaryResponse, UpdateUserRequest,
+    UpsertResellerQuotaRequest, UserRecord,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -28,7 +28,7 @@ use crate::accounting::dispatch_notification;
 use crate::auth::{AuthContext, password};
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::sync::{sync_user_live_add, sync_user_live_remove, synthesize_current_config};
+use crate::sync::{sync_user_live_add, sync_user_live_remove};
 
 #[derive(Debug, Deserialize)]
 pub struct RollupQuery {
@@ -37,7 +37,13 @@ pub struct RollupQuery {
     pub limit: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UserQuery {
+    username: Option<String>,
+}
+
 pub async fn list_users(
+    Query(query): Query<UserQuery>,
     State(state): State<AppState>,
     auth: AuthContext,
 ) -> Result<Json<Vec<UserRecord>>, ApiError> {
@@ -47,6 +53,9 @@ pub async fn list_users(
     } else {
         state.db.list_users().await?
     };
+    if let Some(name) = query.username {
+        users.retain(|u| u.username == name);
+    }
     let online_map = state.online_users_snapshot();
     for u in &mut users {
         if let Some(&conns) = online_map.get(&u.username) {
@@ -57,20 +66,69 @@ pub async fn list_users(
     Ok(Json(users))
 }
 
-pub async fn create_user(
-    State(state): State<AppState>,
-    auth: AuthContext,
-    Json(req): Json<CreateUserRequest>,
-) -> Result<(StatusCode, Json<UserRecord>), ApiError> {
-    auth.require_role(AdminRole::Reseller)?;
-    let username = req.username.trim();
-    if username.len() < 2 || username.len() > 64 {
-        return Err(ApiError::BadRequest(
-            "username must be between 2 and 64 characters".to_owned(),
-        ));
+fn exact_limit(gb: Option<u64>, bytes: Option<u64>) -> Result<Option<i64>, ApiError> {
+    let bad = || ApiError::BadRequest("specify one valid traffic limit in GiB or bytes".into());
+    let value = match (gb, bytes) {
+        (Some(_), Some(_)) => return Err(bad()),
+        (Some(g), None) => g.checked_mul(1 << 30).ok_or_else(bad)?,
+        (None, Some(b)) => b,
+        _ => return Ok(None),
+    };
+    Ok(Some(i64::try_from(value).map_err(|_| bad())?))
+}
+
+fn expiry(
+    days: Option<u32>,
+    at: Option<chrono::DateTime<Utc>>,
+) -> Result<Option<chrono::DateTime<Utc>>, ApiError> {
+    let bad = || ApiError::BadRequest("specify one valid future expiry".into());
+    if let Some(at) = at {
+        if days.is_some() || at <= Utc::now() {
+            return Err(bad());
+        }
+        return Ok(Some(at));
     }
-    let limit_bytes = i64::try_from(req.traffic_limit_gb.saturating_mul(1024 * 1024 * 1024))
-        .unwrap_or(i64::MAX);
+    days.filter(|d| *d > 0)
+        .map(|d| {
+            Utc::now()
+                .checked_add_signed(Duration::try_days(i64::from(d)).ok_or_else(bad)?)
+                .ok_or_else(bad)
+        })
+        .transpose()
+}
+
+async fn replay(
+    state: &AppState,
+    owner: Uuid,
+    req: &CreateUserRequest,
+    payload: &str,
+) -> Result<Option<UserRecord>, ApiError> {
+    let Some(op) = req.operation_id else {
+        return Ok(None);
+    };
+    let Some((original, user)) = state.db.provisioning_result(owner, op).await? else {
+        return Ok(None);
+    };
+    if original != payload {
+        return Err(ApiError::Conflict("operation payload changed".into()));
+    }
+    let id = user
+        .and_then(|s| Uuid::parse_str(&s).ok())
+        .ok_or_else(|| ApiError::Conflict("original user was deleted".into()))?;
+    let result = state
+        .db
+        .get_user_by_id(id)
+        .await?
+        .filter(|u| u.owner_admin_id == Some(owner))
+        .ok_or_else(|| ApiError::Conflict("original user is unavailable".into()))?;
+    Ok(Some(result))
+}
+
+async fn check_reseller_budget(
+    state: &AppState,
+    auth: &AuthContext,
+    limit_bytes: i64,
+) -> Result<(), ApiError> {
     if auth.admin.role == AdminRole::Reseller
         && let Some(quota) = state.db.get_reseller_quota(auth.admin.id).await?
     {
@@ -82,22 +140,229 @@ pub async fn create_user(
             )));
         }
         let max_bytes = quota.max_traffic_gb.saturating_mul(1024 * 1024 * 1024);
-        if max_bytes > 0 && used_bytes.saturating_add(limit_bytes) > max_bytes {
+        if max_bytes > 0 && (limit_bytes == 0 || used_bytes.saturating_add(limit_bytes) > max_bytes)
+        {
             return Err(ApiError::Forbidden(format!(
                 "reseller traffic allocation exceeds quota ({} GB)",
                 quota.max_traffic_gb
             )));
         }
     }
-    let (status, expire_at, on_hold_secs) = if let Some(hold_days) = req.on_hold_days.filter(|&d| d > 0) {
+    Ok(())
+}
+
+type UserTiming = (&'static str, Option<chrono::DateTime<Utc>>, Option<i64>);
+
+fn user_timing(req: &CreateUserRequest) -> Result<UserTiming, ApiError> {
+    let exact = if let Some(sec) = req.lifetime_seconds {
+        if sec <= 0
+            || req.expire_at.is_some()
+            || req.expire_days.is_some()
+            || req.on_hold_days.is_some()
+        {
+            return Err(ApiError::BadRequest(
+                "invalid or conflicting lifetime".into(),
+            ));
+        }
+        Some(
+            Duration::try_seconds(sec)
+                .and_then(|d| Utc::now().checked_add_signed(d))
+                .ok_or_else(|| ApiError::BadRequest("lifetime overflow".into()))?,
+        )
+    } else {
+        req.expire_at
+    };
+    let (status, expire_at, on_hold_secs) = if let Some(hold_days) =
+        req.on_hold_days.filter(|&d| d > 0)
+    {
+        if req.expire_at.is_some() || req.expire_days.unwrap_or(0) > 0 || hold_days > 3_650_000 {
+            return Err(ApiError::BadRequest(
+                "invalid on-hold duration or conflicting expiry".into(),
+            ));
+        }
         ("on_hold", None, Some(i64::from(hold_days) * 86_400))
     } else {
-        let exp = req
-            .expire_days
-            .filter(|&d| d > 0)
-            .map(|d| Utc::now() + Duration::days(i64::from(d)));
-        ("active", exp, None)
+        ("active", expiry(req.expire_days, exact)?, None)
     };
+    Ok((status, expire_at, on_hold_secs))
+}
+
+async fn bind_user(
+    state: &AppState,
+    auth: &AuthContext,
+    req: &CreateUserRequest,
+    created: &mut UserRecord,
+) -> Result<(), ApiError> {
+    let mut effective = req.inbound_ids.clone();
+    if !req.group_ids.is_empty() {
+        state
+            .db
+            .replace_user_groups(created.id, &req.group_ids)
+            .await?;
+        effective.extend(state.db.list_inbound_ids_for_groups(&req.group_ids).await?);
+        created.group_ids = state.db.list_user_group_ids(created.id).await?;
+    }
+    let local = state.db.ensure_local_node().await?;
+    let mut ids = req.node_ids.clone();
+    if !effective.is_empty() {
+        let routes = state.db.list_inbounds().await?;
+        let owners: Vec<Uuid> = routes
+            .iter()
+            .filter(|ib| effective.contains(&ib.id))
+            .filter_map(crate::split_pair::pair)
+            .map(|p| p.upload)
+            .collect();
+        if ids.is_empty() {
+            if owners.iter().any(|id| *id != local) {
+                if owners.len() != effective.len() {
+                    return Err(ApiError::BadRequest(
+                        "Select owner nodes explicitly for mixed Split-IP plans".into(),
+                    ));
+                }
+                ids = owners;
+            }
+        } else if owners.iter().any(|id| !ids.contains(id)) {
+            return Err(ApiError::BadRequest(
+                "Select the upload owner for every paired inbound".into(),
+            ));
+        }
+    }
+    if !ids.is_empty() {
+        if !crate::sync::managed() || auth.admin.role == AdminRole::Reseller {
+            return Err(ApiError::Forbidden(
+                "node assignment requires managed mode and administrative access".into(),
+            ));
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        state.db.allocate_user(created.id, &ids).await?;
+    }
+    if !effective.is_empty() || !req.group_ids.is_empty() {
+        let enc = state
+            .vault
+            .encrypt(&created.id.to_string())
+            .map_err(didvan_db::DbError::from)?;
+        state
+            .db
+            .replace_user_inbounds(created.id, &effective, &enc, &req.inbound_ids)
+            .await?;
+    }
+    Ok(())
+}
+
+fn validate_subscription_rate(
+    auth: &AuthContext,
+    owner: Option<Uuid>,
+    rate: Option<u16>,
+    cap: Option<i64>,
+) -> Result<(), ApiError> {
+    if rate.is_none() && cap.is_none() {
+        return Ok(());
+    }
+    if auth.scope.as_deref() == Some("provisioning") {
+        auth.require_role(AdminRole::Admin)?;
+        if owner != Some(auth.admin.id) {
+            return Err(ApiError::Forbidden(
+                "Subscription belongs to another owner".into(),
+            ));
+        }
+    } else {
+        auth.require_role(AdminRole::SuperAdmin)?;
+    }
+    validate_rate(rate, cap)
+}
+
+fn validate_rate(rate: Option<u16>, cap: Option<i64>) -> Result<(), ApiError> {
+    if !crate::sync::managed() || rate.is_some_and(|r| r > 1000) || cap.is_some_and(|v| v <= 0) {
+        return Err(ApiError::BadRequest(
+            "Managed core, 0–1000 percent and positive raw cap required".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn traffic_rates(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<didvan_db::rating::Rates>, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    Ok(Json(state.db.rates().await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateChange {
+    kind: String,
+    id: Uuid,
+    rate_pct: Option<u16>,
+    raw_limit: Option<i64>,
+}
+
+pub async fn set_rate(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(change): Json<RateChange>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    validate_rate(change.rate_pct, change.raw_limit)?;
+    if change.kind != "users" && change.raw_limit.is_some() {
+        return Err(ApiError::BadRequest("raw cap is per subscription".into()));
+    }
+    let _lock = state.config_lock.lock().await;
+    state
+        .db
+        .set_rate(&change.kind, change.id, change.rate_pct, change.raw_limit)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn validate_user_note(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 500
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(ApiError::BadRequest(
+            "note must be at most 500 characters without control bytes".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<CreateUserRequest>,
+) -> Result<(StatusCode, Json<UserRecord>), ApiError> {
+    auth.require_role(AdminRole::Reseller)?;
+    validate_subscription_rate(&auth, Some(auth.admin.id), req.rate_pct, req.raw_limit)?;
+    let username = req.username.trim();
+    if username.len() < 2
+        || username.len() > 64
+        || username == ".."
+        || username.chars().any(char::is_control)
+    {
+        return Err(ApiError::BadRequest(
+            "username must be between 2 and 64 characters".to_owned(),
+        ));
+    }
+    let limit_bytes = exact_limit(req.traffic_limit_gb, req.traffic_limit_bytes)?
+        .ok_or_else(|| ApiError::BadRequest("traffic limit required".into()))?;
+    let _lock = state.config_lock.lock().await;
+    let payload = password::sha256_hex(
+        &serde_json::to_string(&req).map_err(|e| ApiError::Internal(e.to_string()))?,
+    );
+    if let Some(result) = replay(&state, auth.admin.id, &req, &payload).await? {
+        return Ok((StatusCode::OK, Json(result)));
+    }
+    if state.db.username_exists(username).await? {
+        return Err(ApiError::Conflict("username already exists".into()));
+    }
+    check_reseller_budget(&state, &auth, limit_bytes).await?;
+    let (status, expire_at, on_hold_secs) = user_timing(&req)?;
+    state.zurvan.api.health().await?;
+    crate::sync::drain_revocations(&state).await?;
     let token = password::generate_token();
 
     let mut created = state
@@ -105,7 +370,7 @@ pub async fn create_user(
         .create_user(
             username,
             req.email.as_deref(),
-            status,
+            "provisioning",
             limit_bytes,
             expire_at,
             on_hold_secs,
@@ -115,26 +380,230 @@ pub async fn create_user(
             Some(auth.admin.id),
         )
         .await?;
-    let mut effective_inbounds = req.inbound_ids.clone();
-    if !req.group_ids.is_empty() {
-        let _ = state.db.replace_user_groups(created.id, &req.group_ids).await;
-        if let Ok(group_ibs) = state.db.list_inbound_ids_for_groups(&req.group_ids).await {
-            for ib_id in group_ibs {
-                if !effective_inbounds.contains(&ib_id) {
-                    effective_inbounds.push(ib_id);
-                }
+    let note = match req.note.as_deref() {
+        Some(raw) => validate_user_note(raw)?,
+        None => String::new(),
+    };
+    let result = async {
+        if !note.is_empty() {
+            state.db.set_user_note(created.id, &note).await?;
+            created.note.clone_from(&note);
+        }
+        bind_user(&state, &auth, &req, &mut created).await?;
+        if auth.scope.as_deref() == Some("provisioning") {
+            super::resilience::preflight(&state, &created.sub_token, status).await?;
+        }
+        if req.rate_pct.is_some() || req.raw_limit.is_some() {
+            state
+                .db
+                .set_rate("users", created.id, req.rate_pct, req.raw_limit)
+                .await?;
+        }
+        state
+            .db
+            .activate_user(
+                created.id,
+                status,
+                auth.admin.id,
+                req.operation_id,
+                &payload,
+            )
+            .await?;
+        status.clone_into(&mut created.status);
+        sync_user_live_add(&state, created.id).await?;
+        Ok::<(), ApiError>(())
+    }
+    .await;
+    if let Err(err) = result {
+        crate::sync::rollback_creation(&state, created.id, username).await?;
+        return Err(err);
+    }
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn apply_bulk_quota_or_expiry(
+    state: &AppState,
+    auth: &AuthContext,
+    user: &UserRecord,
+    req: &BulkUserActionRequest,
+) -> Result<(), ApiError> {
+    let id = user.id;
+    if req.action == "add_data" {
+        let delta_gb = req
+            .delta_gb
+            .ok_or_else(|| ApiError::BadRequest("delta_gb required".into()))?;
+        let delta_bytes = delta_gb
+            .checked_mul(1 << 30)
+            .ok_or_else(|| ApiError::BadRequest("traffic delta out of range".into()))?;
+        let next_limit = user.traffic_limit_bytes.saturating_add(delta_bytes).max(0);
+        if auth.admin.role == AdminRole::Reseller
+            && delta_bytes > 0
+            && let Some(quota) = state.db.get_reseller_quota(auth.admin.id).await?
+        {
+            let (_, used_bytes) = state.db.get_reseller_usage(auth.admin.id).await?;
+            let max_bytes = quota.max_traffic_gb.saturating_mul(1 << 30);
+            if max_bytes > 0 && used_bytes.saturating_add(delta_bytes) > max_bytes {
+                return Err(ApiError::Forbidden(
+                    "reseller traffic quota exceeded".into(),
+                ));
             }
         }
-        created.group_ids = state.db.list_user_group_ids(created.id).await.unwrap_or_default();
-    }
-    if let Ok(cred_enc) = state.vault.encrypt(&created.id.to_string()) {
+        let reactivate =
+            user.status == "limited" && (next_limit == 0 || user.traffic_used_bytes < next_limit);
         let _ = state
             .db
-            .replace_user_inbounds(created.id, &effective_inbounds, &cred_enc)
-            .await;
+            .update_user_details(
+                id,
+                None,
+                reactivate.then_some("active"),
+                Some(next_limit),
+                user.expire_at,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        if reactivate {
+            sync_user_live_add(state, id).await?;
+        } else if crate::sync::managed() {
+            let _ = crate::sync::apply_local(state).await;
+        }
+        return Ok(());
     }
-    sync_user_live_add(&state, created.id).await;
-    Ok((StatusCode::CREATED, Json(created)))
+    let days = req
+        .delta_days
+        .ok_or_else(|| ApiError::BadRequest("delta_days required".into()))?;
+    let now = Utc::now();
+    let base = if days >= 0 {
+        user.expire_at.map_or(now, |dt| dt.max(now))
+    } else {
+        user.expire_at.unwrap_or(now)
+    };
+    let next_expire = base + Duration::days(i64::from(days));
+    let reactivate = user.status == "expired" && next_expire > now;
+    let _ = state
+        .db
+        .update_user_details(
+            id,
+            None,
+            reactivate.then_some("active"),
+            None,
+            Some(next_expire),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    if reactivate {
+        sync_user_live_add(state, id).await?;
+    } else if crate::sync::managed() {
+        let _ = crate::sync::apply_local(state).await;
+    }
+    Ok(())
+}
+
+async fn apply_bulk_single(
+    state: &AppState,
+    auth: &AuthContext,
+    user: &UserRecord,
+    req: &BulkUserActionRequest,
+) -> Result<(), ApiError> {
+    let id = user.id;
+    if matches!(req.action.as_str(), "delete" | "disable" | "revoke_sub") {
+        crate::recovery::journal::record(state, id, &user.sub_token).await?;
+    }
+    match req.action.as_str() {
+        "enable" => {
+            let _ = state.db.update_user_status(id, "active").await?;
+            if let Err(err) = sync_user_live_add(state, id).await {
+                state.db.update_user_status(id, "disabled").await?;
+                crate::sync::drain_revocations(state).await?;
+                return Err(err);
+            }
+        }
+        "disable" => {
+            let _ = state.db.update_user_status(id, "disabled").await?;
+            sync_user_live_remove(state, &user.username).await?;
+        }
+        "reset_traffic" => {
+            state.db.reset_user_traffic(id).await?;
+            if user.status == "limited" {
+                sync_user_live_add(state, id).await?;
+            }
+        }
+        "delete" => {
+            let _ = state.db.delete_subscription(id).await?;
+            sync_user_live_remove(state, &user.username).await?;
+        }
+        "revoke_sub" => {
+            let token = password::generate_token();
+            let _ = state
+                .db
+                .update_user_details(
+                    id,
+                    None,
+                    None,
+                    None,
+                    user.expire_at,
+                    None,
+                    None,
+                    Some(&token),
+                    None,
+                    None,
+                )
+                .await?;
+            if matches!(user.status.as_str(), "active" | "on_hold") {
+                if !crate::sync::managed() {
+                    let _ = state.zurvan.api.remove_user(&user.username).await;
+                }
+                sync_user_live_add(state, id).await?;
+            }
+        }
+        "add_data" | "extend_expire" => {
+            apply_bulk_quota_or_expiry(state, auth, user, req).await?;
+        }
+        "assign_groups" => {
+            let group_ids = req
+                .group_ids
+                .clone()
+                .ok_or_else(|| ApiError::BadRequest("group_ids required".into()))?;
+            let mut updated = user.clone();
+            let patch = UpdateUserRequest {
+                email: None,
+                status: None,
+                traffic_limit_gb: None,
+                traffic_limit_bytes: None,
+                expire_days: None,
+                expire_at: None,
+                clear_expiry: None,
+                ip_limit: None,
+                reset_strategy: None,
+                rotate_token: None,
+                inbound_ids: None,
+                group_ids: Some(group_ids),
+                rate_pct: None,
+                add_raw_bytes: None,
+                note: None,
+            };
+            update_bindings(state, &mut updated, &patch).await?;
+            if matches!(user.status.as_str(), "active" | "on_hold") {
+                if !crate::sync::managed() {
+                    let _ = state.zurvan.api.remove_user(&user.username).await;
+                }
+                sync_user_live_add(state, id).await?;
+            }
+        }
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "unknown bulk action: {other}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub async fn bulk_user_action(
@@ -143,37 +612,23 @@ pub async fn bulk_user_action(
     Json(req): Json<BulkUserActionRequest>,
 ) -> Result<StatusCode, ApiError> {
     auth.require_role(AdminRole::Reseller)?;
-    for id in req.ids {
-        let user_opt = state.db.get_user_by_id(id).await?;
-        if auth.admin.role == AdminRole::Reseller
-            && user_opt.as_ref().and_then(|u| u.owner_admin_id) != Some(auth.admin.id)
-        {
-            return Err(ApiError::Forbidden("resellers can only manage their own users".to_owned()));
+    let _lock = state.config_lock.lock().await;
+    let mut users = Vec::new();
+    for id in &req.ids {
+        let user = state
+            .db
+            .get_user_by_id(*id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+        if auth.admin.role == AdminRole::Reseller && user.owner_admin_id != Some(auth.admin.id) {
+            return Err(ApiError::Forbidden(
+                "resellers can only manage their own users".into(),
+            ));
         }
-        match req.action.as_str() {
-            "enable" => {
-                let _ = state.db.update_user_status(id, "active").await?;
-                sync_user_live_add(&state, id).await;
-            }
-            "disable" => {
-                let _ = state.db.update_user_status(id, "disabled").await?;
-                if let Some(u) = user_opt {
-                    sync_user_live_remove(&state, &u.username).await;
-                }
-            }
-            "reset_traffic" => {
-                let _ = state.db.reset_user_traffic(id).await?;
-            }
-            "delete" => {
-                let _ = state.db.delete_subscription(id).await?;
-                if let Some(u) = user_opt {
-                    sync_user_live_remove(&state, &u.username).await;
-                }
-            }
-            other => {
-                return Err(ApiError::BadRequest(format!("unknown bulk action: {other}")));
-            }
-        }
+        users.push(user);
+    }
+    for user in &users {
+        apply_bulk_single(&state, &auth, user, &req).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -250,7 +705,8 @@ pub async fn create_notification_channel(
         "discord" | "telegram" | "slack" | "smtp" | "email" | "webhook"
     ) {
         return Err(ApiError::BadRequest(
-            "supported channel types are discord, telegram, slack, smtp, email, and webhook".to_owned(),
+            "supported channel types are discord, telegram, slack, smtp, email, and webhook"
+                .to_owned(),
         ));
     }
     let enc = state
@@ -271,7 +727,9 @@ pub async fn delete_notification_channel(
 ) -> Result<StatusCode, ApiError> {
     auth.require_role(AdminRole::Admin)?;
     if !state.db.delete_notification_channel(id).await? {
-        return Err(ApiError::NotFound("notification channel not found".to_owned()));
+        return Err(ApiError::NotFound(
+            "notification channel not found".to_owned(),
+        ));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -349,8 +807,13 @@ async fn lookup_geoip(target: Option<&str>) -> Option<GeoIpInfo> {
         .timeout(StdDuration::from_secs(3))
         .build()
         .ok()?;
-    let url = match target.map(str::trim).filter(|s| !s.is_empty() && !is_non_public_host(s)) {
-        Some(host) => format!("http://ip-api.com/json/{host}?fields=status,query,countryCode,lat,lon"),
+    let url = match target
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_non_public_host(s))
+    {
+        Some(host) => {
+            format!("http://ip-api.com/json/{host}?fields=status,query,countryCode,lat,lon")
+        }
         None => "http://ip-api.com/json/?fields=status,query,countryCode,lat,lon".to_owned(),
     };
     let resp = client.get(url).send().await.ok()?;
@@ -386,7 +849,11 @@ pub async fn list_nodes(
 
     for node in &mut nodes {
         let needs_ip = node.is_local && is_non_public_host(&node.address);
-        let needs_geo = node.country_code.as_deref().map_or("", str::trim).is_empty()
+        let needs_geo = node
+            .country_code
+            .as_deref()
+            .map_or("", str::trim)
+            .is_empty()
             || node.lat.is_none()
             || node.lon.is_none();
         if !needs_ip && !needs_geo {
@@ -410,7 +877,11 @@ pub async fn list_nodes(
             Some(node.address.as_str())
         };
         if let Some(info) = lookup_geoip(target).await {
-            let updated_addr = if needs_ip { Some(info.ip.as_str()) } else { None };
+            let updated_addr = if needs_ip {
+                Some(info.ip.as_str())
+            } else {
+                None
+            };
             let _ = state
                 .db
                 .update_node_geo(
@@ -439,71 +910,7 @@ pub async fn list_nodes(
             }
         }
     }
-    // Fallback: if a remote node has 0 reported traffic_up/down, aggregate its inbounds traffic_used_bytes
-    if let Ok(inbounds) = state.db.list_inbounds().await {
-        for node in &mut nodes {
-            if node.traffic_up_bytes == 0 && node.traffic_down_bytes == 0 {
-                let ib_sum: u64 = inbounds
-                    .iter()
-                    .filter(|ib| ib.node_id == node.id)
-                    .map(|ib| ib.traffic_used_bytes.max(0) as u64)
-                    .sum();
-                if ib_sum > 0 {
-                    node.traffic_down_bytes = ib_sum;
-                }
-            }
-        }
-    }
     Ok(Json(nodes))
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct UpdateNodeRequest {
-    pub name: String,
-    pub address: String,
-    pub api_port: u16,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    pub country_code: Option<String>,
-    pub lat: Option<f64>,
-    pub lon: Option<f64>,
-}
-
-pub async fn update_node(
-    State(state): State<AppState>,
-    auth: AuthContext,
-    Path(id): Path<Uuid>,
-    Json(req): Json<UpdateNodeRequest>,
-) -> Result<Json<NodeRecord>, ApiError> {
-    auth.require_role(AdminRole::Admin)?;
-    let name = req.name.trim();
-    let address = req.address.trim();
-    if name.is_empty() || address.is_empty() {
-        return Err(ApiError::BadRequest("name and address are required".to_owned()));
-    }
-    let tags_json = serde_json::to_string(&req.tags).unwrap_or_else(|_| "[]".to_owned());
-    let updated = state
-        .db
-        .update_node_fields(
-            id,
-            name,
-            address,
-            req.api_port,
-            &tags_json,
-            req.country_code.as_deref(),
-            req.lat,
-            req.lon,
-        )
-        .await?;
-    if !updated {
-        return Err(ApiError::NotFound("node not found".to_owned()));
-    }
-    let nodes = state.db.list_nodes().await?;
-    let node = nodes
-        .into_iter()
-        .find(|n| n.id == id)
-        .ok_or_else(|| ApiError::NotFound("node not found".to_owned()))?;
-    Ok(Json(node))
 }
 
 pub async fn create_node(
@@ -512,14 +919,69 @@ pub async fn create_node(
     Json(mut req): Json<CreateNodeRequest>,
 ) -> Result<(StatusCode, Json<NodeRecord>), ApiError> {
     auth.require_role(AdminRole::Admin)?;
-    if req.name.trim().is_empty() || req.address.trim().is_empty() {
-        return Err(ApiError::BadRequest("node name and address are required".to_owned()));
+    prepare_node(&mut req).await?;
+    let created = state.db.create_node(&req).await?;
+    state.events.publish_alert(
+        AlertSeverity::Info,
+        "Node Registered",
+        format!(
+            "Edge node '{}' ({}) added to fleet",
+            created.name, created.address
+        ),
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn update_node(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(mut req): Json<CreateNodeRequest>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    prepare_node(&mut req).await?;
+    let _lock = state.config_lock.lock().await;
+    if !state.db.update_remote_node(id, &req).await? {
+        return Err(ApiError::Conflict(
+            "Name in use or remote node unavailable".into(),
+        ));
     }
-    let missing_cc = req
-        .country_code
-        .as_deref()
-        .map_or("", str::trim)
-        .is_empty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn prepare_node(req: &mut CreateNodeRequest) -> Result<(), ApiError> {
+    if req.api_port == 0
+        || !super::hosts::valid_address(req.address.trim())
+        || req.lat.is_some_and(|v| !(-90.0..=90.0).contains(&v))
+        || req.lon.is_some_and(|v| !(-180.0..=180.0).contains(&v))
+    {
+        return Err(ApiError::BadRequest(
+            "Invalid node address, port or coordinates".into(),
+        ));
+    }
+    if req.name.trim().is_empty() || req.address.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "node name and address are required".to_owned(),
+        ));
+    }
+    let mut normalized_ips = Vec::new();
+    for raw in &req.allowed_ips {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let valid = validate_ip_or_cidr(trimmed)?;
+        if !normalized_ips.contains(&valid) {
+            normalized_ips.push(valid);
+        }
+    }
+    if normalized_ips.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "allowed_ips supports at most 64 IP/CIDR entries".to_owned(),
+        ));
+    }
+    req.allowed_ips = normalized_ips;
+    let missing_cc = req.country_code.as_deref().map_or("", str::trim).is_empty();
     if (missing_cc || req.lat.is_none() || req.lon.is_none())
         && let Some(info) = lookup_geoip(Some(req.address.trim())).await
     {
@@ -541,13 +1003,7 @@ pub async fn create_node(
             *cc = normalized;
         }
     }
-    let created = state.db.create_node(&req).await?;
-    state.events.publish_alert(
-        AlertSeverity::Info,
-        "Node Registered",
-        format!("Edge node '{}' ({}) added to fleet", created.name, created.address),
-    );
-    Ok((StatusCode::CREATED, Json(created)))
+    Ok(())
 }
 
 pub async fn delete_node(
@@ -556,20 +1012,297 @@ pub async fn delete_node(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     auth.require_role(AdminRole::Admin)?;
+    let _lock = state.config_lock.lock().await;
+    if state
+        .db
+        .list_inbounds()
+        .await?
+        .iter()
+        .any(|ib| crate::split_pair::pair(ib).is_some_and(|p| p.contains(id)))
+    {
+        return Err(ApiError::Conflict(
+            "Remove the Split-IP pairing before deleting this node".into(),
+        ));
+    }
     if !state.db.delete_node(id).await? {
         return Err(ApiError::NotFound(
             "node not found or local primary node cannot be deleted".to_owned(),
         ));
     }
+    state.pending.remove(&id);
+    state.applied.remove(&id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn ip_in_allowlist(caller: IpAddr, rules: &[String]) -> bool {
+    let caller = caller.to_canonical();
+    rules.iter().any(|rule| {
+        let trimmed = rule.trim();
+        if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+            let (Ok(net_ip), Ok(prefix)) = (ip_part.parse::<IpAddr>(), prefix_part.parse::<u8>())
+            else {
+                return false;
+            };
+            let net_ip = net_ip.to_canonical();
+            match (caller, net_ip) {
+                (IpAddr::V4(c), IpAddr::V4(n)) if prefix <= 32 => {
+                    if prefix == 0 {
+                        true
+                    } else {
+                        let mask = !0_u32 << (32 - prefix);
+                        (u32::from(c) & mask) == (u32::from(n) & mask)
+                    }
+                }
+                (IpAddr::V6(c), IpAddr::V6(n)) if prefix <= 128 => {
+                    if prefix == 0 {
+                        true
+                    } else {
+                        let mask = !0_u128 << (128 - prefix);
+                        (u128::from(c) & mask) == (u128::from(n) & mask)
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            trimmed
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical() == caller)
+        }
+    })
+}
+
+pub(super) async fn agent_node(
+    state: &AppState,
+    auth: &AuthContext,
+    caller_ip: IpAddr,
+) -> Result<NodeRecord, ApiError> {
+    let id = auth
+        .edge
+        .ok_or_else(|| ApiError::Forbidden("node-specific credential required".into()))?;
+    let node = state
+        .db
+        .list_nodes()
+        .await?
+        .into_iter()
+        .find(|n| !n.is_local && n.id == id)
+        .ok_or_else(|| ApiError::Forbidden("unknown node".into()))?;
+    if !node.allowed_ips.is_empty() && !ip_in_allowlist(caller_ip, &node.allowed_ips) {
+        let details = serde_json::json!({ "node_name": node.name }).to_string();
+        let _ = state
+            .db
+            .insert_audit_log(
+                Some(auth.admin.id),
+                Some(&auth.admin.username),
+                "agent.ip_rejected",
+                "node",
+                Some(&node.id.to_string()),
+                &caller_ip.to_string(),
+                &details,
+            )
+            .await;
+        return Err(ApiError::Forbidden(
+            "agent source IP is not in node allowlist".into(),
+        ));
+    }
+    Ok(node)
+}
+
+pub async fn node_assignments(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<Value>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let _lock = state.config_lock.lock().await;
+    let inbounds = state.db.list_inbounds().await?;
+    let local_excluded = state.db.local_excluded_inbounds().await?;
+    let mut rows = Vec::new();
+    for node in state.db.list_nodes().await? {
+        let edges = if node.is_local {
+            Vec::new()
+        } else {
+            state.db.edge_inbounds(node.id).await?
+        };
+        let ids: Vec<_> = inbounds
+            .iter()
+            .filter(|ib| {
+                let assigned = if node.is_local {
+                    !local_excluded.contains(&ib.id)
+                } else {
+                    edges.contains(&ib.id)
+                };
+                crate::split_pair::select(ib, node.id, assigned)
+            })
+            .map(|ib| ib.id)
+            .collect();
+        let enabled: Vec<_> = inbounds
+            .iter()
+            .filter(|ib| {
+                ib.is_enabled && ids.contains(&ib.id) && (node.is_local || ib.protocol == "vless")
+            })
+            .collect();
+        let lease = state.applied.get(&node.id);
+        let status = match lease.as_deref() {
+            Some(l) if l.matches_inbounds(&enabled) => "applied",
+            Some(l) if l.active() => "pending",
+            _ => "unconfirmed",
+        };
+        drop(lease);
+        if auth.scope.as_deref() == Some("provisioning") {
+            let ids: Vec<_> = enabled
+                .iter()
+                .filter(|ib| crate::split_pair::pair(ib).is_none_or(|p| p.upload == node.id))
+                .map(|ib| ib.id)
+                .collect();
+            rows.push(serde_json::json!({
+                "node_id": node.id, "name": node.name, "is_local": node.is_local,
+                "inbound_ids": ids, "status": status
+            }));
+            continue;
+        }
+        let users: Vec<_> = state.db.allocations(node.id).await?.into_keys().collect();
+        rows.push(serde_json::json!({
+            "node_id": node.id, "name": node.name, "is_local": node.is_local,
+            "inbound_ids": ids, "user_ids": users, "status": status
+        }));
+    }
+    Ok(Json(serde_json::json!({
+        "managed": crate::sync::managed(), "nodes": rows
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssignmentChange {
+    node_id: Uuid,
+    inbound_id: Uuid,
+    enabled: bool,
+}
+
+pub async fn edit_assignments(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(changes): Json<Vec<AssignmentChange>>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    let lock = state.config_lock.lock().await;
+    let nodes = state.db.list_nodes().await?;
+    let inbounds = state.db.list_inbounds().await?;
+    let mut seen = std::collections::HashSet::new();
+    let mut remote_edits = Vec::new();
+    let mut local_edits = Vec::new();
+    for change in changes {
+        let Some(target) = nodes.iter().find(|n| n.id == change.node_id) else {
+            return Err(ApiError::BadRequest("Unknown node in assignment".into()));
+        };
+        if !seen.insert((change.node_id, change.inbound_id)) {
+            return Err(ApiError::BadRequest(
+                "Duplicate node and inbound pair".into(),
+            ));
+        }
+        let Some(ib) = inbounds
+            .iter()
+            .find(|ib| ib.id == change.inbound_id && crate::split_pair::pair(ib).is_none())
+        else {
+            return Err(ApiError::BadRequest(
+                "Expected non-paired inbound for node assignment".into(),
+            ));
+        };
+        if target.is_local {
+            local_edits.push((change.inbound_id, change.enabled));
+        } else {
+            if !crate::sync::managed() {
+                return Err(ApiError::Conflict("Managed mode required".into()));
+            }
+            super::cores::check_manual(&state, change.node_id).await?;
+            if change.enabled && ib.protocol != "vless" {
+                return Err(ApiError::BadRequest(
+                    "Expected unique remote node and VLESS inbound pairs".into(),
+                ));
+            }
+            remote_edits.push((change.node_id, change.inbound_id, change.enabled));
+        }
+    }
+    if !remote_edits.is_empty() {
+        state.db.edit_edge_inbounds(&remote_edits).await?;
+    }
+    if !local_edits.is_empty() {
+        state.db.edit_local_inbounds(&local_edits).await?;
+    }
+    drop(lock);
+    if !local_edits.is_empty() {
+        let _ = crate::sync::auto_sync_zurvan(&state, None, "Local node inbound assignment").await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn set_edge_inbounds(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(ids): Json<Vec<Uuid>>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    let lock = state.config_lock.lock().await;
+    let target = state
+        .db
+        .list_nodes()
+        .await?
+        .into_iter()
+        .find(|n| n.id == id)
+        .ok_or_else(|| ApiError::NotFound("node not found".into()))?;
+    let inbounds = state.db.list_inbounds().await?;
+    if target.is_local {
+        if ids.iter().any(|ib_id| {
+            !inbounds
+                .iter()
+                .any(|i| i.id == *ib_id && crate::split_pair::pair(i).is_none())
+        }) {
+            return Err(ApiError::BadRequest(
+                "invalid inbound for local node".into(),
+            ));
+        }
+        let excluded: Vec<Uuid> = inbounds
+            .iter()
+            .filter(|i| crate::split_pair::pair(i).is_none() && !ids.contains(&i.id))
+            .map(|i| i.id)
+            .collect();
+        state.db.set_local_excluded_inbounds(&excluded).await?;
+        drop(lock);
+        let _ = crate::sync::auto_sync_zurvan(&state, None, "Local node inbound assignment").await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if ids.iter().any(|ib_id| {
+        !inbounds.iter().any(|i| {
+            i.id == *ib_id && crate::split_pair::pair(i).is_none() && i.protocol == "vless"
+        })
+    }) {
+        return Err(ApiError::BadRequest(
+            "managed edge requires VLESS inbounds".into(),
+        ));
+    }
+    super::cores::check_manual(&state, id).await?;
+    state.db.set_edge_inbounds(id, &ids).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn agent_heartbeat(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     auth: AuthContext,
     Json(req): Json<AgentHeartbeatRequest>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require_role(AdminRole::Admin)?;
+    let caller_ip = super::auth::client_ip_addr(&headers, peer);
+    let node = agent_node(&state, &auth, caller_ip).await?;
+    if req.node_name != node.name {
+        return Err(ApiError::Forbidden("wrong node".into()));
+    }
+    let _lock = state.config_lock.lock().await;
+    let (_, lease) = state
+        .pending
+        .remove_if(&node.id, |_, lease| {
+            req.applied_lease == Some(lease.id) && lease.active()
+        })
+        .ok_or_else(|| ApiError::Conflict("missing or stale policy acknowledgement".into()))?;
     let updated = state
         .db
         .touch_node_heartbeat(
@@ -582,80 +1315,200 @@ pub async fn agent_heartbeat(
     if !updated {
         return Err(ApiError::NotFound("node not registered".to_owned()));
     }
+    if !state.db.confirm_policy(node.id, lease.id).await? {
+        return Err(ApiError::Conflict("policy confirmation superseded".into()));
+    }
+    state.applied.insert(node.id, lease);
+    if let Err(err) = state
+        .db
+        .sample_node(
+            node.id,
+            req.agent_version.as_deref(),
+            req.core_version.as_deref(),
+        )
+        .await
+    {
+        tracing::warn!(%err, "node sampling failed");
+    }
     state.update_node_online_users(&req.node_name, req.online_users);
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn agent_traffic_report(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     auth: AuthContext,
     Json(req): Json<AgentTrafficReportRequest>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require_role(AdminRole::Admin)?;
-    let mut node_up: u64 = 0;
-    let mut node_down: u64 = 0;
-    for item in req.users {
-        node_up = node_up.saturating_add(item.bytes_up);
-        node_down = node_down.saturating_add(item.bytes_down);
-        if item.bytes_up == 0 && item.bytes_down == 0 {
-            continue;
-        }
-        if let Ok(Some((user_id, status, limit, used))) = state
-            .db
-            .record_user_traffic_delta(&item.name, item.bytes_up, item.bytes_down)
-            .await
-            && status == "active"
-            && limit > 0
-            && used >= limit
-        {
-            let _ = state.db.update_user_status(user_id, "limited").await;
-            let _ = state.zurvan.api.remove_user(&item.name).await;
-            state.events.publish_alert(
-                AlertSeverity::Warning,
-                "Quota Exceeded",
-                format!(
-                    "User '{}' reached traffic cap via node '{}' and was suspended",
-                    item.name, req.node_name
-                ),
-            );
-        }
+    let caller_ip = super::auth::client_ip_addr(&headers, peer);
+    let node = agent_node(&state, &auth, caller_ip).await?;
+    if req.node_name != node.name {
+        return Err(ApiError::Forbidden("wrong node".into()));
     }
-    if node_up == 0 && node_down == 0 {
-        for item in &req.inbounds {
-            node_up = node_up.saturating_add(item.bytes_up);
-            node_down = node_down.saturating_add(item.bytes_down);
-        }
+    if !req.snapshot.durable {
+        return Err(ApiError::Conflict("durable ledger required".into()));
     }
-    if node_up > 0 || node_down > 0 {
-        let _ = state
+    state
+        .db
+        .pin_ledger(node.id, req.snapshot.runtime_id)
+        .await?;
+    let (disabled, newly_limited) = {
+        let _lock = state.config_lock.lock().await;
+        let result = state
             .db
-            .record_node_traffic_delta(&req.node_name, node_up, node_down)
-            .await;
+            .apply_snapshot_detailed(Some(&req.node_name), &req.snapshot)
+            .await?;
+        if let Err(err) = crate::sync::drain_revocations(&state).await {
+            tracing::warn!(%err, "local revocation queued after remote accounting");
+        }
+        result
+    };
+    for username in newly_limited {
+        crate::accounting::publish_alert_with_cooldown(
+            &state.events,
+            &format!("user_limited:{username}"),
+            StdDuration::from_secs(1800),
+            AlertSeverity::Warning,
+            "User Quota Exhausted",
+            format!("User '{username}' reached traffic limit and was marked limited"),
+        );
     }
-    for item in req.inbounds {
-        if item.bytes_up == 0 && item.bytes_down == 0 {
-            continue;
-        }
-        if let Ok(Some((inbound_id, is_enabled, limit, used))) = state
-            .db
-            .record_inbound_traffic_delta(&item.name, item.bytes_up, item.bytes_down)
-            .await
-            && is_enabled
-            && limit > 0
-            && used >= limit
-        {
-            let _ = state.db.set_inbound_enabled(inbound_id, false).await;
-            state.events.publish_alert(
-                AlertSeverity::Warning,
-                "Inbound Traffic Cap Reached",
-                format!(
-                    "Inbound '{}' reached its total flow cap via node '{}' and was disabled",
-                    item.name, req.node_name
-                ),
-            );
-        }
+    crate::accounting::check_node_quota_alerts(&state.db, &state.events).await;
+    if !disabled.is_empty() {
+        crate::sync::auto_sync_zurvan(&state, None, "Remote inbound quota").await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn match_rule_reason(
+    rule: &didvan_shared::RoutingRuleRecord,
+    domain: &str,
+    ip: &str,
+    proto: &str,
+    inbound: &str,
+    port: Option<u16>,
+) -> Option<String> {
+    let m: Value = serde_json::from_str(&rule.match_json).unwrap_or(Value::Null);
+    let inbound_list: Vec<&str> = m
+        .get("inbound")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !inbound_list.is_empty() && !inbound.is_empty() && !inbound_list.contains(&inbound) {
+        return None;
+    }
+    let has_criteria = [
+        "domain",
+        "domain_suffix",
+        "domain_keyword",
+        "ip_cidr",
+        "protocol",
+        "port",
+        "rule_set",
+    ]
+    .iter()
+    .any(|key| {
+        m.get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    });
+    if !has_criteria {
+        return (!inbound_list.is_empty()
+            && !inbound.is_empty()
+            && inbound_list.contains(&inbound))
+        .then(|| format!("Matched inbound scope '{inbound}'"));
+    }
+    if !domain.is_empty()
+        && m.get("domain")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|d| domain == d.to_ascii_lowercase())
+            })
+    {
+        return Some(format!("Matched exact domain '{domain}'"));
+    }
+    if !domain.is_empty()
+        && m.get("domain_suffix")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().filter_map(Value::as_str).any(|s| {
+                    let norm = s.to_ascii_lowercase();
+                    domain == norm.trim_start_matches('.') || domain.ends_with(&norm)
+                })
+            })
+    {
+        return Some(format!("Matched domain_suffix rule for '{domain}'"));
+    }
+    if !domain.is_empty()
+        && m.get("domain_keyword")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|k| !k.is_empty() && domain.contains(&k.to_ascii_lowercase()))
+            })
+    {
+        return Some(format!("Matched domain_keyword rule for '{domain}'"));
+    }
+    if !ip.is_empty()
+        && m.get("ip_cidr")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().filter_map(Value::as_str).any(|c| {
+                    let prefix = c.split('/').next().unwrap_or("");
+                    !prefix.is_empty()
+                        && ip.starts_with(prefix.trim_end_matches('0').trim_end_matches('.'))
+                })
+            })
+    {
+        return Some(format!("Matched ip_cidr rule for '{ip}'"));
+    }
+    if let Some(target_port) = port
+        && m.get("port").and_then(Value::as_array).is_some_and(|arr| {
+            arr.iter().any(|p| {
+                p.as_u64() == Some(u64::from(target_port))
+                    || p.as_str().and_then(|s| s.parse::<u16>().ok()) == Some(target_port)
+            })
+        })
+    {
+        return Some(format!("Matched destination port {target_port}"));
+    }
+    if !proto.is_empty()
+        && m.get("protocol")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|p| p.eq_ignore_ascii_case(proto))
+            })
+    {
+        return Some(format!("Matched sniffed protocol '{proto}'"));
+    }
+    if !domain.is_empty()
+        && let Some(matched_tag) = m.get("rule_set").and_then(Value::as_array).and_then(|arr| {
+            arr.iter().filter_map(Value::as_str).find(|tag| {
+                let t = tag.to_ascii_lowercase();
+                let is_ir = std::path::Path::new(domain)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ir"));
+                (t.contains("ir") && is_ir)
+                    || (t.contains("openai")
+                        && (domain.contains("openai.com")
+                            || domain.contains("chatgpt.com")
+                            || domain.contains("claude.ai")))
+                    || (t.contains("ads")
+                        && (domain.contains("doubleclick")
+                            || domain.contains("adservice")
+                            || domain.contains("ads.")))
+            })
+        })
+    {
+        return Some(format!("Matched rule_set '{matched_tag}' for '{domain}'"));
+    }
+    None
 }
 
 pub async fn trace_route(
@@ -667,55 +1520,43 @@ pub async fn trace_route(
     let outbounds = state.db.list_outbounds().await?;
     let default_tag = outbounds
         .iter()
-        .find(|o| o.is_default)
+        .find(|o| {
+            o.is_default
+                && req
+                    .node_id
+                    .is_none_or(|nid| o.node_ids.is_empty() || o.node_ids.contains(&nid))
+        })
+        .or_else(|| outbounds.iter().find(|o| o.is_default))
         .map_or_else(|| "direct".to_owned(), |o| o.tag.clone());
 
-    let domain = req.domain.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let domain = req
+        .domain
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let ip = req.ip.as_deref().unwrap_or("").trim();
-    let proto = req.protocol.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let proto = req
+        .protocol
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let inbound = req.inbound.as_deref().unwrap_or("").trim();
 
     for rule in rules.into_iter().filter(|r| r.is_enabled) {
-        let m: Value = serde_json::from_str(&rule.match_json).unwrap_or(Value::Null);
-        if !domain.is_empty()
-            && let Some(suffixes) = m.get("domain_suffix").and_then(Value::as_array)
-            && suffixes
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|s| domain.ends_with(&s.to_ascii_lowercase()))
+        if req
+            .node_id
+            .is_some_and(|nid| !rule.node_ids.is_empty() && !rule.node_ids.contains(&nid))
         {
-            return Ok(Json(RouteTraceResponse {
-                matched_rule_name: Some(rule.name),
-                matched_priority: Some(rule.priority),
-                outbound_tag: rule.outbound_tag,
-                reason: format!("Matched domain_suffix rule for '{domain}'"),
-            }));
+            continue;
         }
-        if !ip.is_empty()
-            && let Some(cidrs) = m.get("ip_cidr").and_then(Value::as_array)
-            && cidrs.iter().filter_map(Value::as_str).any(|c| {
-                let prefix = c.split('/').next().unwrap_or("");
-                !prefix.is_empty() && ip.starts_with(prefix.trim_end_matches('0').trim_end_matches('.'))
-            })
-        {
+        if let Some(reason) = match_rule_reason(&rule, &domain, ip, &proto, inbound, req.port) {
             return Ok(Json(RouteTraceResponse {
                 matched_rule_name: Some(rule.name),
                 matched_priority: Some(rule.priority),
                 outbound_tag: rule.outbound_tag,
-                reason: format!("Matched ip_cidr rule for '{ip}'"),
-            }));
-        }
-        if !proto.is_empty()
-            && let Some(protos) = m.get("protocol").and_then(Value::as_array)
-            && protos
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|p| p.eq_ignore_ascii_case(&proto))
-        {
-            return Ok(Json(RouteTraceResponse {
-                matched_rule_name: Some(rule.name),
-                matched_priority: Some(rule.priority),
-                outbound_tag: rule.outbound_tag,
-                reason: format!("Matched sniffed protocol '{proto}'"),
+                reason,
             }));
         }
     }
@@ -751,9 +1592,9 @@ fn validate_ip_or_cidr(raw: &str) -> Result<String, ApiError> {
         }
         Ok(format!("{ip}/{prefix}"))
     } else {
-        let ip: std::net::IpAddr = trimmed
-            .parse()
-            .map_err(|_| ApiError::BadRequest("ip_address must be a valid IPv4/IPv6 address or CIDR".to_owned()))?;
+        let ip: std::net::IpAddr = trimmed.parse().map_err(|_| {
+            ApiError::BadRequest("ip_address must be a valid IPv4/IPv6 address or CIDR".to_owned())
+        })?;
         Ok(ip.to_string())
     }
 }
@@ -861,6 +1702,152 @@ pub async fn nftables_preview(
     Ok(Json(NftablesPreviewResponse { script, port_count }))
 }
 
+async fn update_bindings(
+    state: &AppState,
+    updated: &mut UserRecord,
+    req: &UpdateUserRequest,
+) -> Result<(), ApiError> {
+    let previous_groups = if req.group_ids.is_some() {
+        state.db.list_user_group_ids(updated.id).await?
+    } else {
+        Vec::new()
+    };
+    let old_inbounds = if req.group_ids.is_some() {
+        state
+            .db
+            .list_inbound_ids_for_groups(&previous_groups)
+            .await?
+    } else {
+        Vec::new()
+    };
+
+    if let Some(ref group_ids) = req.group_ids {
+        state.db.replace_user_groups(updated.id, group_ids).await?;
+    }
+    updated.group_ids = state.db.list_user_group_ids(updated.id).await?;
+
+    if let Some(ref inbound_ids) = req.inbound_ids {
+        let cred_enc = state
+            .vault
+            .encrypt(&updated.id.to_string())
+            .map_err(didvan_db::DbError::from)?;
+        let mut effective = inbound_ids.clone();
+        {
+            let group_ibs = state
+                .db
+                .list_inbound_ids_for_groups(&updated.group_ids)
+                .await?;
+            for ib_id in group_ibs {
+                if !effective.contains(&ib_id) {
+                    effective.push(ib_id);
+                }
+            }
+        }
+        state
+            .db
+            .replace_user_inbounds(updated.id, &effective, &cred_enc, inbound_ids)
+            .await?;
+    } else if req.group_ids.is_some() {
+        let cred_enc = state
+            .vault
+            .encrypt(&updated.id.to_string())
+            .map_err(didvan_db::DbError::from)?;
+        let next_group_ibs = state
+            .db
+            .list_inbound_ids_for_groups(&updated.group_ids)
+            .await?;
+        let to_add: Vec<Uuid> = next_group_ibs
+            .iter()
+            .copied()
+            .filter(|ib| !old_inbounds.contains(ib))
+            .collect();
+        let to_remove: Vec<Uuid> = old_inbounds
+            .iter()
+            .copied()
+            .filter(|ib| !next_group_ibs.contains(ib))
+            .collect();
+        state
+            .db
+            .sync_user_group_inbounds(updated.id, &cred_enc, &to_add, &to_remove)
+            .await?;
+    }
+
+    Ok(())
+}
+
+fn validate_status(req: &UpdateUserRequest) -> Result<(), ApiError> {
+    if req
+        .status
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "on_hold" | "active" | "disabled" | "expired" | "limited"))
+    {
+        return Err(ApiError::BadRequest("invalid user status".into()));
+    }
+    Ok(())
+}
+
+fn updated_expiry(
+    req: &UpdateUserRequest,
+    existing: &UserRecord,
+) -> Result<Option<chrono::DateTime<Utc>>, ApiError> {
+    if req.clear_expiry.unwrap_or(false) {
+        if req.expire_at.is_some() || req.expire_days.is_some() {
+            return Err(ApiError::BadRequest(
+                "conflicting expiry instructions".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(expiry(req.expire_days, req.expire_at)?.or(existing.expire_at))
+}
+
+async fn reconcile_updated_user(
+    state: &AppState,
+    existing: &UserRecord,
+    updated: &mut UserRecord,
+    req: &UpdateUserRequest,
+    token_rotated: bool,
+) -> Result<(), ApiError> {
+    if matches!(updated.status.as_str(), "active" | "on_hold") {
+        if updated.expire_at.is_some_and(|t| t <= Utc::now()) {
+            updated.status = "expired".into();
+        } else if updated.traffic_limit_bytes > 0
+            && updated.traffic_used_bytes >= updated.traffic_limit_bytes
+        {
+            updated.status = "limited".into();
+        }
+    }
+    if !matches!(updated.status.as_str(), "active" | "on_hold") {
+        state
+            .db
+            .update_user_status(updated.id, &updated.status)
+            .await?;
+        sync_user_live_remove(state, &updated.username).await?;
+    } else if req.inbound_ids.is_some()
+        || req.group_ids.is_some()
+        || token_rotated
+        || !matches!(existing.status.as_str(), "active" | "on_hold")
+        || existing.expire_at.is_some_and(|t| t <= Utc::now())
+        || (existing.traffic_limit_bytes > 0
+            && existing.traffic_used_bytes >= existing.traffic_limit_bytes)
+    {
+        if !crate::sync::managed() {
+            state.zurvan.api.remove_user(&updated.username).await?;
+        }
+        if let Err(err) = sync_user_live_add(state, updated.id).await {
+            state.db.update_user_status(updated.id, "disabled").await?;
+            crate::sync::drain_revocations(state).await?;
+            return Err(err);
+        }
+    } else {
+        if crate::sync::managed() {
+            crate::sync::apply_local(state).await?;
+        }
+        crate::sync::persist_users(state).await?;
+    }
+    Ok(())
+}
+
 pub async fn update_user(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -868,17 +1855,24 @@ pub async fn update_user(
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<Json<UserRecord>, ApiError> {
     auth.require_role(AdminRole::Reseller)?;
+    let _lock = state.config_lock.lock().await;
     let existing = state
         .db
         .get_user_by_id(id)
         .await?
         .ok_or_else(|| ApiError::NotFound("user not found".to_owned()))?;
     if auth.admin.role == AdminRole::Reseller && existing.owner_admin_id != Some(auth.admin.id) {
-        return Err(ApiError::Forbidden("resellers can only update their own users".to_owned()));
+        return Err(ApiError::Forbidden(
+            "resellers can only update their own users".to_owned(),
+        ));
     }
-    let limit_bytes = req
-        .traffic_limit_gb
-        .map(|gb| i64::try_from(gb.saturating_mul(1024 * 1024 * 1024)).unwrap_or(i64::MAX));
+    validate_subscription_rate(
+        &auth,
+        existing.owner_admin_id,
+        req.rate_pct,
+        req.add_raw_bytes,
+    )?;
+    let limit_bytes = exact_limit(req.traffic_limit_gb, req.traffic_limit_bytes)?;
     if auth.admin.role == AdminRole::Reseller
         && let Some(new_limit) = limit_bytes
         && let Some(quota) = state.db.get_reseller_quota(auth.admin.id).await?
@@ -888,23 +1882,31 @@ pub async fn update_user(
             .saturating_sub(existing.traffic_limit_bytes)
             .saturating_add(new_limit);
         let max_bytes = quota.max_traffic_gb.saturating_mul(1024 * 1024 * 1024);
-        if max_bytes > 0 && projected > max_bytes {
+        if max_bytes > 0 && (new_limit == 0 || projected > max_bytes) {
             return Err(ApiError::Forbidden(format!(
                 "reseller traffic allocation exceeds quota ({} GB)",
                 quota.max_traffic_gb
             )));
         }
     }
-    let expire_at = req
-        .expire_days
-        .filter(|&d| d > 0)
-        .map(|d| Utc::now() + Duration::days(i64::from(d)));
-    let new_token = if req.rotate_token.unwrap_or(false) {
-        Some(password::generate_token())
-    } else {
-        None
+    validate_status(&req)?;
+    let expire_at = updated_expiry(&req, &existing)?;
+    let new_token = req
+        .rotate_token
+        .unwrap_or(false)
+        .then(password::generate_token);
+    let validated_note = match req.note.as_deref() {
+        Some(raw) => Some(validate_user_note(raw)?),
+        None => None,
     };
-
+    if new_token.is_some()
+        || req
+            .status
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "active" | "on_hold"))
+    {
+        crate::recovery::journal::record(&state, id, &existing.sub_token).await?;
+    }
     let mut updated = state
         .db
         .update_user_details(
@@ -916,83 +1918,79 @@ pub async fn update_user(
             req.ip_limit,
             req.reset_strategy.as_deref(),
             new_token.as_deref(),
+            req.rate_pct,
+            req.add_raw_bytes,
         )
         .await?
         .ok_or_else(|| ApiError::NotFound("user not found".to_owned()))?;
-
-    let prev_group_ids = if req.group_ids.is_some() {
-        state.db.list_user_group_ids(updated.id).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let prev_group_ibs = if req.group_ids.is_some() {
-        state.db.list_inbound_ids_for_groups(&prev_group_ids).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    if let Some(ref group_ids) = req.group_ids {
-        let _ = state.db.replace_user_groups(updated.id, group_ids).await;
-        updated.group_ids = state.db.list_user_group_ids(updated.id).await.unwrap_or_default();
-    } else {
-        updated.group_ids = state.db.list_user_group_ids(updated.id).await.unwrap_or_default();
+    if let Some(note) = validated_note {
+        state.db.set_user_note(updated.id, &note).await?;
+        updated.note = note;
     }
-
-    if let Some(ref inbound_ids) = req.inbound_ids
-        && let Ok(cred_enc) = state.vault.encrypt(&updated.id.to_string())
-    {
-        let mut effective = inbound_ids.clone();
-        if let Ok(group_ibs) = state.db.list_inbound_ids_for_groups(&updated.group_ids).await {
-            for ib_id in group_ibs {
-                if !effective.contains(&ib_id) {
-                    effective.push(ib_id);
-                }
-            }
-        }
-        let _ = state
-            .db
-            .replace_user_inbounds(updated.id, &effective, &cred_enc)
-            .await;
-    } else if req.group_ids.is_some()
-        && let Ok(cred_enc) = state.vault.encrypt(&updated.id.to_string())
-    {
-        let next_group_ibs = state
-            .db
-            .list_inbound_ids_for_groups(&updated.group_ids)
-            .await
-            .unwrap_or_default();
-        let to_add: Vec<Uuid> = next_group_ibs
-            .iter()
-            .copied()
-            .filter(|ib| !prev_group_ibs.contains(ib))
-            .collect();
-        let to_remove: Vec<Uuid> = prev_group_ibs
-            .iter()
-            .copied()
-            .filter(|ib| !next_group_ibs.contains(ib))
-            .collect();
-        let _ = state
-            .db
-            .sync_user_group_inbounds(updated.id, &cred_enc, &to_add, &to_remove)
-            .await;
-    }
-
-    sync_user_live_remove(&state, &updated.username).await;
-    if matches!(updated.status.as_str(), "active" | "on_hold") {
-        sync_user_live_add(&state, updated.id).await;
-    }
-
+    update_bindings(&state, &mut updated, &req).await?;
+    reconcile_updated_user(&state, &existing, &mut updated, &req, new_token.is_some()).await?;
     Ok(Json(updated))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BindingFilter {
+    #[serde(default)]
+    direct: bool,
+}
+
 pub async fn user_inbound_bindings(
+    Query(filter): Query<BindingFilter>,
     State(state): State<AppState>,
     auth: AuthContext,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<Uuid>>, ApiError> {
     auth.require_role(AdminRole::Reseller)?;
-    let ids = state.db.list_user_inbound_ids(id).await?;
+    if auth.admin.role == AdminRole::Reseller
+        && state
+            .db
+            .get_user_by_id(id)
+            .await?
+            .and_then(|u| u.owner_admin_id)
+            != Some(auth.admin.id)
+    {
+        return Err(ApiError::Forbidden("user belongs to another owner".into()));
+    }
+    let ids = if filter.direct {
+        state.db.list_direct_inbound_ids(id).await?
+    } else {
+        state.db.list_user_inbound_ids(id).await?
+    };
     Ok(Json(ids))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UserTrafficQuery {
+    pub range: Option<String>,
+}
+
+pub async fn user_traffic_history(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Query(query): Query<UserTrafficQuery>,
+) -> Result<Json<Vec<TrafficRollupPoint>>, ApiError> {
+    auth.require_role(AdminRole::Reseller)?;
+    let user = state
+        .db
+        .get_user_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("user not found".to_owned()))?;
+    if auth.admin.role == AdminRole::Reseller && user.owner_admin_id != Some(auth.admin.id) {
+        return Err(ApiError::Forbidden("user belongs to another owner".into()));
+    }
+    let range = query.range.as_deref().unwrap_or("24h");
+    if !matches!(range, "24h" | "7d" | "30d") {
+        return Err(ApiError::BadRequest(
+            "range must be one of 24h, 7d, or 30d".to_owned(),
+        ));
+    }
+    let points = state.db.query_user_traffic_history(id, range).await?;
+    Ok(Json(points))
 }
 
 pub async fn traffic_rollups(
@@ -1027,17 +2025,27 @@ pub async fn traffic_summary(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct LedgerQuery {
+    previous_lease: Uuid,
+    ledger: Uuid,
+}
+
 pub async fn agent_sync(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     auth: AuthContext,
+    Query(query): Query<LedgerQuery>,
 ) -> Result<Json<AgentSyncResponse>, ApiError> {
-    auth.require_role(AdminRole::Admin)?;
-    let config_toml = synthesize_current_config(&state).await?;
-    let config_hash = password::sha256_hex(&config_toml);
-    Ok(Json(AgentSyncResponse {
-        config_toml,
-        config_hash,
-    }))
+    let caller_ip = super::auth::client_ip_addr(&headers, peer);
+    let node = agent_node(&state, &auth, caller_ip).await?;
+    let _lock = state.config_lock.lock().await;
+    state.db.pin_ledger(node.id, query.ledger).await?;
+    let (mut doc, lease) = crate::sync::policy(&state, node.id, query.ledger).await?;
+    crate::sync::reserve_policy(&state, node.id, Some(query.previous_lease), &mut doc).await?;
+    state.pending.insert(node.id, lease);
+    Ok(Json(doc))
 }
 
 pub async fn apply_firewall(
@@ -1070,7 +2078,10 @@ pub async fn apply_firewall(
     match child.wait_with_output().await {
         Ok(res) if res.status.success() => Ok(Json(FirewallApplyResponse {
             applied: true,
-            message: format!("Applied nftables ruleset ({} inbound ports)", preview.port_count),
+            message: format!(
+                "Applied nftables ruleset ({} inbound ports)",
+                preview.port_count
+            ),
             rules_preview: preview.script,
         })),
         Ok(res) => Ok(Json(FirewallApplyResponse {
@@ -1121,362 +2132,4 @@ pub async fn prometheus_metrics(State(state): State<AppState>) -> Response {
         HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
     resp
-}
-
-
-#[derive(Debug, Deserialize)]
-pub struct AutoInstallNodeRequest {
-    pub name: String,
-    pub host: String,
-    #[serde(default = "default_ssh_port")]
-    pub ssh_port: u16,
-    #[serde(default = "default_ssh_user")]
-    pub ssh_username: String,
-    pub ssh_password: String,
-    #[serde(default = "default_agent_api_port")]
-    pub api_port: u16,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    pub country_code: Option<String>,
-    pub lat: Option<f64>,
-    pub lon: Option<f64>,
-    pub controller_url: Option<String>,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct AutoInstallNodeResponse {
-    pub success: bool,
-    pub node: NodeRecord,
-    pub message: String,
-    pub log: String,
-}
-
-fn default_ssh_port() -> u16 {
-    22
-}
-fn default_ssh_user() -> String {
-    "root".to_owned()
-}
-fn default_agent_api_port() -> u16 {
-    9090
-}
-
-fn is_safe_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
-}
-
-fn is_safe_url(s: &str) -> bool {
-    (s.starts_with("http://") || s.starts_with("https://"))
-        && s.len() <= 256
-        && s.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '.' | '-' | '_' | ':' | '/' | '?' | '=' | '&')
-        })
-}
-
-pub async fn auto_install_node(
-    State(state): State<AppState>,
-    auth: AuthContext,
-    Json(req): Json<AutoInstallNodeRequest>,
-) -> Result<(StatusCode, Json<AutoInstallNodeResponse>), ApiError> {
-    auth.require_role(AdminRole::Admin)?;
-    let name = req.name.trim().to_owned();
-    let host = req.host.trim().to_owned();
-    let ssh_user = req.ssh_username.trim().to_owned();
-    let controller_url = req
-        .controller_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_owned())
-        .ok_or_else(|| ApiError::BadRequest("controller_url is required".to_owned()))?;
-
-    if !is_safe_token(&name) {
-        return Err(ApiError::BadRequest(
-            "Node name may only contain letters, digits, '-', '_', '.'".to_owned(),
-        ));
-    }
-    if !is_safe_token(&host) {
-        return Err(ApiError::BadRequest("Invalid server IP or hostname".to_owned()));
-    }
-    if !is_safe_token(&ssh_user) {
-        return Err(ApiError::BadRequest("Invalid SSH username".to_owned()));
-    }
-    if req.ssh_password.is_empty() {
-        return Err(ApiError::BadRequest("SSH password is required".to_owned()));
-    }
-    if req.ssh_port == 0 || req.api_port == 0 {
-        return Err(ApiError::BadRequest("Ports must be between 1 and 65535".to_owned()));
-    }
-    if !is_safe_url(&controller_url) {
-        return Err(ApiError::BadRequest("Invalid controller URL".to_owned()));
-    }
-
-    // Create a dedicated scoped API key for this edge node's didvan-agent
-    let raw_secret = password::generate_token();
-    let raw_token = format!("dv_live_{raw_secret}");
-    let prefix: String = raw_token.chars().take(14).collect();
-    let hash = password::sha256_hex(&raw_token);
-    let key_name = format!("auto-node-{name}");
-    let created_key = state
-        .db
-        .create_api_key(&key_name, &prefix, &hash, "full_admin", Some(auth.admin.id))
-        .await?;
-
-    // Build remote installer script (runs cleanly on Ubuntu/Debian amd64/arm64)
-    let remote_script = format!(
-        r#"set -euo pipefail
-echo "[1/5] Checking architecture & tools..."
-ARCH="$(uname -m)"
-case "$ARCH" in
-  x86_64|amd64) ASSET_ARCH="amd64" ;;
-  aarch64|arm64) ASSET_ARCH="arm64" ;;
-  *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
-esac
-if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
-  if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl tar ca-certificates >/dev/null
-  fi
-fi
-
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-echo "[2/5] Downloading latest Zurvan Core ($ASSET_ARCH)..."
-Z_URL="$(curl -fsSL -H 'User-Agent: Didvan-Installer' 'https://api.github.com/repos/Zurvan-Core/Zurvan/releases/latest' | grep -oE 'https://github\.com/Zurvan-Core/Zurvan/releases/download/[^"]*/zurvan-linux-'"$ASSET_ARCH"'\.tar\.gz' | head -n 1 || true)"
-if [ -z "$Z_URL" ]; then
-  Z_URL="https://github.com/Zurvan-Core/Zurvan/releases/latest/download/zurvan-linux-$ASSET_ARCH.tar.gz"
-fi
-curl -fsSL -o "$TMP_DIR/zurvan.tar.gz" "$Z_URL"
-tar -xzf "$TMP_DIR/zurvan.tar.gz" -C "$TMP_DIR"
-Z_BIN="$(find "$TMP_DIR" -maxdepth 3 -type f -name 'zurvan' | head -n 1)"
-[ -n "$Z_BIN" ] || {{ echo "zurvan binary not found in archive"; exit 1; }}
-install -m 0755 "$Z_BIN" /usr/local/bin/zurvan
-
-echo "[3/5] Downloading latest Didvan Agent ($ASSET_ARCH)..."
-D_URL="https://github.com/Zurvan-Core/Didvan/releases/latest/download/didvan-linux-$ASSET_ARCH.tar.gz"
-curl -fsSL -o "$TMP_DIR/didvan.tar.gz" "$D_URL"
-mkdir -p "$TMP_DIR/didvan"
-tar -xzf "$TMP_DIR/didvan.tar.gz" -C "$TMP_DIR/didvan"
-A_BIN="$(find "$TMP_DIR/didvan" -maxdepth 3 -type f -name 'didvan-agent' | head -n 1)"
-[ -n "$A_BIN" ] || {{ echo "didvan-agent binary not found in archive"; exit 1; }}
-install -m 0755 "$A_BIN" /usr/local/bin/didvan-agent
-
-echo "[4/5] Configuring systemd services..."
-mkdir -p /etc/didvan-edge
-if [ ! -f /etc/didvan-edge/zurvan.toml ]; then
-  cat >/etc/didvan-edge/zurvan.toml <<'TOML'
-[log]
-level = "info"
-format = "compact"
-
-[api]
-rest_listen = "127.0.0.1:{api_port}"
-TOML
-fi
-
-cat >/etc/systemd/system/didvan-zurvan.service <<'UNIT'
-[Unit]
-Description=Zurvan Core (Managed by Didvan)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/zurvan run -c /etc/didvan-edge/zurvan.toml
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-cat >/etc/systemd/system/didvan-agent.service <<'UNIT'
-[Unit]
-Description=Didvan Edge Node Agent
-After=network-online.target didvan-zurvan.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/didvan-agent --controller-url {controller_url} --node-name {name} --api-key {raw_token} --zurvan-api-url http://127.0.0.1:{api_port} --zurvan-config-path /etc/didvan-edge/zurvan.toml
-Restart=always
-RestartSec=5
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-chmod 0600 /etc/systemd/system/didvan-agent.service
-systemctl daemon-reload
-systemctl enable --now didvan-zurvan.service >/dev/null 2>&1 || systemctl restart didvan-zurvan.service
-systemctl enable --now didvan-agent.service >/dev/null 2>&1 || systemctl restart didvan-agent.service
-sleep 2
-
-echo "[5/5] Verifying services..."
-Z_STAT="$(systemctl is-active didvan-zurvan.service || true)"
-A_STAT="$(systemctl is-active didvan-agent.service || true)"
-echo "zurvan=$Z_STAT agent=$A_STAT"
-if [ "$Z_STAT" != "active" ] || [ "$A_STAT" != "active" ]; then
-  journalctl -u didvan-zurvan.service -u didvan-agent.service -n 15 --no-pager || true
-  exit 1
-fi
-echo "OK: Edge node {name} installed and connected."
-"#,
-        api_port = req.api_port,
-        controller_url = controller_url,
-        name = name,
-        raw_token = raw_token,
-    );
-
-    // Prepare temporary SSH_ASKPASS script (wiped immediately after command completes)
-    let askpass_path = std::env::temp_dir().join(format!("dv-askpass-{}.sh", Uuid::new_v4()));
-    let pass_file = std::env::temp_dir().join(format!("dv-pw-{}", Uuid::new_v4()));
-    let write_res = async {
-        tokio::fs::write(&pass_file, req.ssh_password.as_bytes()).await?;
-        let askpass_body = format!("#!/bin/sh\ncat '{}'\n", pass_file.to_string_lossy());
-        tokio::fs::write(&askpass_path, askpass_body).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&pass_file, std::fs::Permissions::from_mode(0o600)).await?;
-            tokio::fs::set_permissions(&askpass_path, std::fs::Permissions::from_mode(0o700)).await?;
-        }
-        Ok::<(), std::io::Error>(())
-    }
-    .await;
-
-    if let Err(e) = write_res {
-        let _ = state.db.delete_api_key(created_key.id).await;
-        let _ = tokio::fs::remove_file(&pass_file).await;
-        let _ = tokio::fs::remove_file(&askpass_path).await;
-        return Err(ApiError::Internal(format!("Failed to prepare SSH auth: {e}")));
-    }
-
-    let ssh_target = format!("{ssh_user}@{host}");
-    let mut cmd = tokio::process::Command::new("ssh");
-    cmd.args([
-        "-p",
-        &req.ssh_port.to_string(),
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "ConnectTimeout=15",
-        "-o",
-        "NumberOfPasswordPrompts=1",
-        "-o",
-        "PreferredAuthentications=password,keyboard-interactive",
-        &ssh_target,
-        "bash -s",
-    ])
-    .env("SSH_ASKPASS", &askpass_path)
-    .env("SSH_ASKPASS_REQUIRE", "force")
-    .env("DISPLAY", "none:0")
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
-
-    let ssh_exec = tokio::time::timeout(StdDuration::from_secs(180), async {
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(remote_script.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        child.wait_with_output().await
-    })
-    .await;
-
-    // Immediately shred temporary credential files
-    let _ = tokio::fs::remove_file(&pass_file).await;
-    let _ = tokio::fs::remove_file(&askpass_path).await;
-
-    let output = match ssh_exec {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            let _ = state.db.delete_api_key(created_key.id).await;
-            return Err(ApiError::Internal(format!("SSH execution failed: {e}")));
-        }
-        Err(_) => {
-            let _ = state.db.delete_api_key(created_key.id).await;
-            return Err(ApiError::Internal("SSH installation timed out after 180s".to_owned()));
-        }
-    };
-
-    let combined_log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-    .replace(&req.ssh_password, "***")
-    .replace(&raw_token, "***");
-
-    if !output.status.success() {
-        let _ = state.db.delete_api_key(created_key.id).await;
-        return Err(ApiError::Internal(format!(
-            "Remote installation failed:\n{}",
-            combined_log.chars().take(1500).collect::<String>()
-        )));
-    }
-
-    // Register node in DB with GeoIP auto-fill
-    let mut create_req = CreateNodeRequest {
-        name: name.clone(),
-        address: host.clone(),
-        api_port: req.api_port,
-        tags: req.tags,
-        country_code: req.country_code,
-        lat: req.lat,
-        lon: req.lon,
-    };
-    let missing_cc = create_req
-        .country_code
-        .as_deref()
-        .map_or("", str::trim)
-        .is_empty();
-    if (missing_cc || create_req.lat.is_none() || create_req.lon.is_none())
-        && let Some(info) = lookup_geoip(Some(host.as_str())).await
-    {
-        if missing_cc {
-            create_req.country_code = Some(info.country_code);
-        }
-        if create_req.lat.is_none() {
-            create_req.lat = Some(info.lat);
-        }
-        if create_req.lon.is_none() {
-            create_req.lon = Some(info.lon);
-        }
-    }
-    if let Some(cc) = create_req.country_code.as_mut() {
-        let norm = cc.trim().to_ascii_uppercase();
-        if norm.is_empty() {
-            create_req.country_code = None;
-        } else {
-            *cc = norm;
-        }
-    }
-
-    let created = state.db.create_node(&create_req).await?;
-    state.events.publish_alert(
-        AlertSeverity::Info,
-        "Edge Node Auto-Installed",
-        format!("Node '{}' ({}) installed via SSH and joined fleet", created.name, created.address),
-    );
-
-    Ok((
-        StatusCode::CREATED,
-        Json(AutoInstallNodeResponse {
-            success: true,
-            node: created,
-            message: format!("Edge node '{name}' installed and connected"),
-            log: combined_log,
-        }),
-    ))
 }

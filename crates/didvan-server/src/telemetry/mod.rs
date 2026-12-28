@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -6,21 +7,24 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use chrono::Utc;
 use didvan_shared::{
-    AlertEvent, AlertSeverity, HostMetricsSnapshot, StreamLogEntry, SupervisorState,
-    WsClientCommand, WsServerEvent, ZurvanMetricsSnapshot,
+    AlertEvent, AlertSeverity, HostMetricsSnapshot, StreamLogEntry, WsClientCommand, WsServerEvent,
+    ZurvanMetricsSnapshot,
 };
 use didvan_zurvan::ZurvanBridge;
 use futures_util::{SinkExt, StreamExt};
 use sysinfo::{Networks, System};
 use tokio::sync::broadcast;
-use tracing::{debug, info, warn};
+use tracing::debug;
 
 use crate::auth::AuthContext;
 use crate::state::AppState;
 
+const MAX_LOG_HISTORY: usize = 300;
+
 #[derive(Debug, Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<WsServerEvent>,
+    logs: Arc<Mutex<VecDeque<StreamLogEntry>>>,
 }
 
 impl Default for EventBus {
@@ -32,14 +36,47 @@ impl Default for EventBus {
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity);
-        Self { tx }
+        Self {
+            tx,
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_HISTORY))),
+        }
     }
 
     pub fn publish(&self, event: WsServerEvent) {
+        if let WsServerEvent::Log(ref entry) = event
+            && let Ok(mut guard) = self.logs.lock()
+        {
+            if guard.len() >= MAX_LOG_HISTORY {
+                guard.pop_front();
+            }
+            guard.push_back(entry.clone());
+        }
         let _ = self.tx.send(event);
     }
 
-    pub fn publish_alert(&self, severity: AlertSeverity, title: impl Into<String>, message: impl Into<String>) {
+    pub fn recent_logs(&self, level: Option<&str>, limit: usize) -> Vec<StreamLogEntry> {
+        let cap = limit.clamp(1, MAX_LOG_HISTORY);
+        let Ok(guard) = self.logs.lock() else {
+            return Vec::new();
+        };
+        let level_filter = level.map(str::trim).filter(|s| !s.is_empty());
+        let mut items: Vec<StreamLogEntry> = guard
+            .iter()
+            .rev()
+            .filter(|e| level_filter.is_none_or(|lvl| e.level.eq_ignore_ascii_case(lvl)))
+            .take(cap)
+            .cloned()
+            .collect();
+        items.reverse();
+        items
+    }
+
+    pub fn publish_alert(
+        &self,
+        severity: AlertSeverity,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
         self.publish(WsServerEvent::Alert(AlertEvent {
             timestamp: Utc::now(),
             severity,
@@ -60,7 +97,8 @@ pub fn spawn_telemetry_tasks(
 ) {
     let host_bus = events.clone();
     tokio::spawn(async move {
-        let mut sys = System::new_all();
+        let mut sys = System::new();
+        sys.refresh_cpu_all();
         let mut networks = Networks::new_with_refreshed_list();
         let mut interval = tokio::time::interval(Duration::from_secs(1));
 
@@ -116,41 +154,13 @@ pub fn spawn_telemetry_tasks(
     let zurvan_bus = events.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
-        let mut last_auto_restart: Option<std::time::Instant> = None;
         loop {
             interval.tick().await;
-            let mut snap = zurvan.supervisor.snapshot().await;
-            if snap.state == SupervisorState::Crashed
-                && last_auto_restart
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
-            {
-                last_auto_restart = Some(std::time::Instant::now());
-                warn!(
-                    last_error = ?snap.last_error,
-                    "zurvan core crashed; attempting automatic restart"
-                );
-                match zurvan.supervisor.start().await {
-                    Ok(restarted) => {
-                        info!(pid = ?restarted.pid, "zurvan core auto-restarted after crash");
-                        zurvan_bus.publish_alert(
-                            AlertSeverity::Warning,
-                            "Zurvan Core Auto-Restarted",
-                            format!(
-                                "Zurvan core exited unexpectedly ({}) and was automatically restarted",
-                                snap.last_error.as_deref().unwrap_or("unknown error")
-                            ),
-                        );
-                        snap = restarted;
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "automatic zurvan core restart failed");
-                    }
-                }
-            }
-            let health = zurvan.api.health().await.ok();
-            let stats = zurvan.api.query_stats(false).await.ok();
+            let status = zurvan.status().await;
+            let health = status.health;
+            let traffic_snapshot = zurvan.api.query_stats(false).await.ok();
 
-            let (total_up, total_down) = stats.map_or((0, 0), |s| {
+            let (total_up, total_down) = traffic_snapshot.map_or((0, 0), |s| {
                 s.inbounds.iter().fold((0_u64, 0_u64), |(u, d), item| {
                     (
                         u.saturating_add(item.bytes_up),
@@ -161,7 +171,7 @@ pub fn spawn_telemetry_tasks(
 
             zurvan_bus.publish(WsServerEvent::ZurvanMetrics(ZurvanMetricsSnapshot {
                 timestamp: Utc::now(),
-                supervisor_state: snap.state,
+                supervisor_state: status.supervisor_state,
                 active_connections: health.as_ref().map_or(0, |h| h.active_connections),
                 dynamic_users: health.as_ref().map_or(0, |h| h.dynamic_users),
                 generation: health.as_ref().map_or(0, |h| h.generation),
@@ -189,11 +199,12 @@ fn count_open_fds() -> u64 {
 }
 
 pub async fn ws_handler(
-    _auth: AuthContext,
+    auth: AuthContext,
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+) -> Result<impl IntoResponse, crate::error::ApiError> {
+    auth.require_role(didvan_shared::AdminRole::Admin)?;
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state)))
 }
 
 fn event_topic(event: &WsServerEvent) -> &'static str {

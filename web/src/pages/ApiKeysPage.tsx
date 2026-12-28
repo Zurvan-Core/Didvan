@@ -7,12 +7,14 @@ import { toast } from "sonner";
 import { CopyableField } from "@/components/ui/origin-inputs";
 import { Badge, Button, Card, InlineAlert, Input } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
-import { systemApi } from "@/lib/api";
+import { systemApi, opsApi } from "@/lib/api";
 import { SPRING_TACTILE, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
 import { copyToClipboard, formatLabel } from "@/lib/utils";
 
 export function ApiKeysPage() {
-  const { t } = useI18n();
+  const { t,locale } = useI18n();
+  const [edge,setEdge] = useState("none");
+  const {data:nodes}=useQuery({queryKey:["nodes"],queryFn:opsApi.listNodes});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [keyName, setKeyName] = useState("Automation Client");
   const [keyScope, setKeyScope] = useState("provisioning");
@@ -28,7 +30,7 @@ export function ApiKeysPage() {
     e.preventDefault();
     setErrorMsg(null);
     try {
-      const res = await systemApi.createApiKey(keyName, keyScope);
+      const res = await systemApi.createApiKey(edge==="none"?keyName:"edge:"+edge,edge==="none"?keyScope:"read_only");
       setCreatedToken(res.raw_token);
       toast.success(t("Scoped API key generated"));
       void refetchKeys();
@@ -72,6 +74,12 @@ export function ApiKeysPage() {
           <div className="flex items-center gap-2 text-sm font-medium text-[#FDFDFD]">
             <KeyRound className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />{t("Generate Scoped API Key")}</div>
           <form onSubmit={handleCreateKey} className="space-y-3">
+            <label className="text-xs">{locale==="fa"?"کاربرد کلید":"Key purpose"}</label>
+            <AppSelect value={edge} onValueChange={v=>{setEdge(v);setCreatedToken(null);}} options={[
+              {value:"none",label:locale==="fa"?"اتصال معمولی":"API integration"},
+              ...(nodes??[]).filter(n=>!n.is_local).map(n=>({value:n.id,label:"Agent · "+n.name}))
+            ]}/>
+            {edge!=="none"?<p className="text-xs break-all">{locale==="fa"?"کلید مختص ارتباط Agent همین نود است.":"Agent key restricted to this node."} <bdi>edge:{edge}</bdi></p>:<>
             <div className="space-y-1.5">
               <label className="text-xs text-[#FDFDFD]/75">{t("Key Name")}</label>
               <Input
@@ -93,6 +101,7 @@ export function ApiKeysPage() {
                 ]}
               />
             </div>
+            </>}
             <Button type="submit" size="sm">{t("Generate Key")}</Button>
           </form>
           {createdToken && (
@@ -179,7 +188,7 @@ export function ApiKeysPage() {
 
         <Card className="p-5 space-y-2.5">
           <div className="flex items-center justify-between">
-            <div className="text-sm font-medium text-[#FDFDFD]">{t("API Key Session Login (API Only)")}</div>
+            <div className="text-sm font-medium text-[#FDFDFD]">{t("API Key Session Login (Full Admin Only)")}</div>
             <motion.button
               type="button"
               whileTap={{ scale: 0.96 }}

@@ -1,5 +1,10 @@
-import Editor from "@monaco-editor/react";
-import { useQuery } from "@tanstack/react-query";
+import { useInboundTargets } from "@/components/fleet";
+import { SecurityFields } from "./SecurityFields";
+import { XhttpFields } from "./XhttpFields";
+import {
+  maskPreview, maskToml, readSecurity, readXhttp, restorePreview, securityError, tuningError,
+  writeSecurity, writeXhttp, type SecurityDraft,
+} from "@/lib/xhttp";
 import {
   Check,
   Copy,
@@ -7,14 +12,12 @@ import {
   Info,
   KeyRound,
   Plus,
-  Radar,
   RefreshCw,
-  ShieldCheck,
   Trash2,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { Button, InlineAlert, Input } from "@/components/ui/primitives";
@@ -29,6 +32,8 @@ import {
 } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { EASE_OUT, SPRING_RAIL } from "@/lib/motion";
+
+const MonacoCodeEditor = lazy(() => import("@/components/monaco-code-editor"));
 
 export const ALL_PROTOCOLS = [
   { id: "vless", label: "VLESS" },
@@ -68,22 +73,12 @@ const TRANSMISSIONS = [
   { value: "tcp", label: "RAW" },
   { value: "tcp-http", label: "TCP HTTP" },
   { value: "ws", label: "WebSocket" },
+  { value: "worker-ws", label: "Cloudflare Worker (WSS)" },
   { value: "http-upgrade", label: "HTTPUpgrade" },
   { value: "grpc", label: "gRPC" },
   { value: "xhttp", label: "XHTTP" },
   { value: "mkcp", label: "mKCP" },
   { value: "meek", label: "Meek" },
-];
-
-const FINGERPRINTS = [
-  { value: "chrome", label: "Chrome" },
-  { value: "firefox", label: "Firefox" },
-  { value: "safari", label: "Safari" },
-  { value: "ios", label: "iOS" },
-  { value: "android", label: "Android" },
-  { value: "edge", label: "Edge" },
-  { value: "random", label: "Random" },
-  { value: "randomized", label: "Randomized" },
 ];
 
 const SHARE_STRATEGIES = [
@@ -156,7 +151,6 @@ const DNS_PROTOCOLS = [
 
 type MainTab = "basics" | "protocol" | "stream" | "security" | "sniffing" | "advanced";
 type AdvancedSubTab = "all" | "settings" | "stream" | "sniffing" | "toml";
-type SecurityMode = "none" | "tls" | "reality";
 
 const MAIN_TABS: { id: MainTab; label: string }[] = [
   { id: "basics", label: "Basics" },
@@ -283,7 +277,7 @@ function FormRow({
 }) {
   return (
     <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[180px_1fr]">
-      <div className="flex items-center gap-1.5 sm:justify-end sm:pr-3">
+      <div className="flex items-center gap-1.5 sm:justify-end sm:pe-3">
         <span className="text-[13px] font-medium text-[#FDFDFD]">{label}</span>
         {hint && (
           <span title={hint} className="text-[#6E6E6E]">
@@ -310,24 +304,16 @@ export function InboundEditorModal({
   onSaved,
 }: InboundEditorModalProps) {
   const { t } = useI18n();
+  const targets = useInboundTargets(open, editing?.id);
   const [activeTab, setActiveTab] = useState<MainTab>("basics");
   const [tabDir, setTabDir] = useState(1);
   const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>("all");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [keygenBusy, setKeygenBusy] = useState(false);
-  const [probeBusy, setProbeBusy] = useState(false);
-  const [probeResult, setProbeResult] = useState<string | null>(null);
   const [preview, setPreview] = useState<InboundPreviewResponse | null>(null);
   const [rawDraft, setRawDraft] = useState<string | null>(null);
   const [rawJsonError, setRawJsonError] = useState<string | null>(null);
-  const [selectedCertId, setSelectedCertId] = useState("manual");
-
-  const { data: certificates } = useQuery({
-    queryKey: ["certificates"],
-    queryFn: proxyApi.listCertificates,
-    enabled: open,
-  });
 
   const [isEnabled, setIsEnabled] = useState(true);
   const [remark, setRemark] = useState("");
@@ -398,23 +384,49 @@ export function InboundEditorModal({
   const [grpcMultiMode, setGrpcMultiMode] = useState(false);
   const [xhttpMode, setXhttpMode] = useState("auto");
   const [xhttpMaxPost, setXhttpMaxPost] = useState("");
+  const [splitIp, setSplitIp] = useState(false);
+  const [downloadIp, setDownloadIp] = useState("");
+  const [downloadSni, setDownloadSni] = useState("");
+  const [twoNodes, setTwoNodes] = useState(false);
+  const [uploadNode, setUploadNode] = useState("");
+  const [downloadNode, setDownloadNode] = useState("");
+  const split = protocol === "vless" && transport === "xhttp" && splitIp;
+  const paired = split && twoNodes;
+  const [xhttp, setXhttp] = useState(() => readXhttp());
+  const [uploadSecurity, setUploadSecurity] = useState(() => readSecurity());
+  const [downloadSecurity, setDownloadSecurity] = useState(() => readSecurity());
+  const [independent, setIndependent] = useState(false);
+  const separate = paired && independent;
+  const { security, sni, privateKey, publicKey, allowInsecure, certPath, keyPath } = uploadSecurity;
+  const updateSecurity = (changes: Partial<SecurityDraft>) =>
+    setUploadSecurity((current) => ({ ...current, ...changes }));
+  const downloadName = separate
+    ? downloadSecurity.sni.split(",").map((name) => name.trim()).find(Boolean) ?? ""
+    : downloadSni.trim();
+  const nodeOptions = targets.items.map((n) => ({ value: n.id, label: n.name + (n.is_local ? " · " + t("Local") : "") }));
+  const loadXhttp = (tr: Record<string, unknown>) => {
+    setXhttp(readXhttp(tr));
+    const roles = tr.node_pair as Record<string, unknown> | undefined;
+    setTwoNodes(!!roles);
+    setUploadNode(typeof roles?.upload === "string" ? roles.upload : "");
+    setDownloadNode(typeof roles?.download === "string" ? roles.download : "");
+    const dl = tr.download_settings as Record<string, unknown> | undefined;
+    setSplitIp(!!dl);
+    setDownloadIp(typeof dl?.server === "string" ? dl.server : "");
+    setDownloadSni(typeof dl?.server_name === "string" ? dl.server_name : "");
+    const mode = typeof tr.mode === "string" ? tr.mode : "auto";
+    setXhttpMode(dl && !["packet-up", "stream-up"].includes(mode) ? "stream-up" : mode);
+    setXhttpMaxPost(tr.sc_max_each_post_bytes ? String(tr.sc_max_each_post_bytes) : "");
+  };
+  const loadSecurity = (tls: Record<string, unknown>) => {
+    setUploadSecurity(readSecurity(tls));
+    setIndependent(Boolean(tls.download));
+    if (tls.download) setDownloadSni("");
+    setDownloadSecurity(readSecurity(tls.download));
+  };
   const [mkcpSeed, setMkcpSeed] = useState("");
   const [mkcpMtu, setMkcpMtu] = useState("1350");
   const [meekUrl, setMeekUrl] = useState("");
-
-  const [security, setSecurity] = useState<SecurityMode>("none");
-  const [dest, setDest] = useState("www.cloudflare.com:443");
-  const [sni, setSni] = useState("www.cloudflare.com");
-  const [fingerprint, setFingerprint] = useState("chrome");
-  const [privateKey, setPrivateKey] = useState("");
-  const [publicKey, setPublicKey] = useState("");
-  const [shortId, setShortId] = useState("");
-  const [spiderX, setSpiderX] = useState("/");
-  const [certPath, setCertPath] = useState("");
-  const [keyPath, setKeyPath] = useState("");
-  const [alpn, setAlpn] = useState("h2,http/1.1");
-  const [allowInsecure, setAllowInsecure] = useState(false);
-  const [echEnabled, setEchEnabled] = useState(false);
 
   const [sniffEnabled, setSniffEnabled] = useState(true);
   const [sniffOverride, setSniffOverride] = useState(false);
@@ -426,10 +438,13 @@ export function InboundEditorModal({
 
   useEffect(() => {
     if (!open) return;
+    targets.reset();
     setActiveTab("basics");
     setAdvancedSubTab("all");
     setErrorMsg(null);
-    setProbeResult(null);
+    setRawDraft(null);
+    setRawJsonError(null);
+    setPreview(null);
 
     if (!editing) {
       setIsEnabled(true);
@@ -495,24 +510,11 @@ export function InboundEditorModal({
       setGrpcServiceName("grpc");
       setGrpcAuthority("");
       setGrpcMultiMode(false);
-      setXhttpMode("auto");
-      setXhttpMaxPost("");
+      loadXhttp({});
       setMkcpSeed("");
       setMkcpMtu("1350");
       setMeekUrl("");
-      setSecurity("none");
-      setDest("www.cloudflare.com:443");
-      setSni("www.cloudflare.com");
-      setFingerprint("chrome");
-      setPrivateKey("");
-      setPublicKey("");
-      setShortId(randomHex(8));
-      setSpiderX("/");
-      setCertPath("");
-      setKeyPath("");
-      setAlpn("h2,http/1.1");
-      setAllowInsecure(false);
-      setEchEnabled(false);
+      loadSecurity({ server_name: "www.cloudflare.com", short_id: randomHex(8) });
       setSniffEnabled(true);
       setSniffOverride(false);
       setSniffHttp(true);
@@ -634,47 +636,12 @@ export function InboundEditorModal({
     setGrpcServiceName(typeof tr.service_name === "string" ? tr.service_name : "grpc");
     setGrpcAuthority(typeof tr.authority === "string" ? tr.authority : "");
     setGrpcMultiMode(Boolean(tr.multi_mode));
-    setXhttpMode(typeof tr.mode === "string" ? tr.mode : "auto");
-    setXhttpMaxPost(tr.sc_max_each_post_bytes ? String(tr.sc_max_each_post_bytes) : "");
+    loadXhttp(tr);
     setMkcpSeed(typeof tr.seed === "string" ? tr.seed : "");
     setMkcpMtu(tr.mtu ? String(tr.mtu) : "1350");
     setMeekUrl(typeof tr.url === "string" ? tr.url : "");
 
-    const sec: SecurityMode =
-      tls.security === "reality" || typeof tls.public_key === "string"
-        ? "reality"
-        : tls.security === "tls" || tls.enabled
-          ? "tls"
-          : "none";
-    setSecurity(sec);
-    setDest(typeof tls.dest === "string" ? tls.dest : "www.cloudflare.com:443");
-    const sniVal = Array.isArray(tls.server_names)
-      ? tls.server_names.join(",")
-      : typeof tls.server_name === "string"
-        ? tls.server_name
-        : "";
-    setSni(sniVal);
-    setFingerprint(typeof tls.fingerprint === "string" ? tls.fingerprint : "chrome");
-    setPrivateKey(typeof tls.private_key === "string" ? tls.private_key : "");
-    setPublicKey(typeof tls.public_key === "string" ? tls.public_key : "");
-    const sidVal = Array.isArray(tls.short_ids)
-      ? tls.short_ids.join(",")
-      : typeof tls.short_id === "string"
-        ? tls.short_id
-        : "";
-    setShortId(sidVal);
-    setSpiderX(typeof tls.spider_x === "string" ? tls.spider_x : "/");
-    setCertPath(typeof tls.certificate_path === "string" ? tls.certificate_path : "");
-    setKeyPath(typeof tls.key_path === "string" ? tls.key_path : "");
-    setAlpn(
-      Array.isArray(tls.alpn)
-        ? tls.alpn.join(",")
-        : typeof tls.alpn === "string"
-          ? tls.alpn
-          : "h2,http/1.1",
-    );
-    setAllowInsecure(Boolean(tls.allow_insecure));
-    setEchEnabled(Boolean(tls.ech));
+    loadSecurity(tls);
 
     setSniffEnabled(editing.sniff_enabled);
     setSniffOverride(editing.sniff_override_destination);
@@ -779,47 +746,18 @@ export function InboundEditorModal({
       if (clientPassword.trim()) settings.password = clientPassword.trim();
     }
 
-    const tlsObj: Record<string, unknown> = { security };
-    if (supportsSecurity(protocol) && security === "reality") {
-      const sniList = sni
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const sidList = shortId
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      tlsObj.enabled = true;
-      tlsObj.dest = dest.trim() || "www.cloudflare.com:443";
-      tlsObj.server_name = sniList[0] ?? "www.cloudflare.com";
-      tlsObj.server_names = sniList;
-      tlsObj.fingerprint = fingerprint;
-      tlsObj.private_key = privateKey.trim();
-      tlsObj.public_key = publicKey.trim();
-      tlsObj.short_ids = sidList;
-      tlsObj.spider_x = spiderX.trim() || "/";
-    } else if (supportsSecurity(protocol) && security === "tls") {
-      tlsObj.enabled = true;
-      if (sni.trim()) tlsObj.server_name = sni.trim();
-      tlsObj.fingerprint = fingerprint;
-      if (certPath.trim()) tlsObj.certificate_path = certPath.trim();
-      if (keyPath.trim()) tlsObj.key_path = keyPath.trim();
-      const alpnList = alpn
-        .split(",")
-        .map((a) => a.trim())
-        .filter(Boolean);
-      if (alpnList.length > 0) tlsObj.alpn = alpnList;
-      if (allowInsecure) tlsObj.allow_insecure = true;
-      if (echEnabled) tlsObj.ech = true;
-    } else {
-      tlsObj.enabled = false;
-      tlsObj.security = "none";
-    }
+    const tlsObj = supportsSecurity(protocol)
+      ? writeSecurity(uploadSecurity, separate ? downloadSecurity : undefined)
+      : { enabled: false, security: "none" };
 
-    const trObj: Record<string, unknown> = { type: effectiveTransport };
+    let trObj: Record<string, unknown> = { type: effectiveTransport };
     if (supportsTransport(protocol)) {
       if (proxyProtocol) trObj.accept_proxy_protocol = true;
-      if (effectiveTransport === "ws") {
+      if (effectiveTransport === "worker-ws") {
+        trObj.path = transportPath.trim();
+        trObj.host = shareHostOverride.trim();
+        tlsObj.server_name = shareHostOverride.trim();
+      } else if (effectiveTransport === "ws") {
         trObj.path = transportPath.trim() || "/";
         if (transportHost.trim()) trObj.host = transportHost.trim();
         if (wsEarlyDataHeader.trim()) trObj.early_data_header = wsEarlyDataHeader.trim();
@@ -834,6 +772,12 @@ export function InboundEditorModal({
         trObj.mode = xhttpMode;
         const maxPost = Number(xhttpMaxPost);
         if (Number.isFinite(maxPost) && maxPost > 0) trObj.sc_max_each_post_bytes = maxPost;
+        trObj = writeXhttp(
+          xhttp,
+          trObj,
+          split ? { server: downloadIp.trim(), ...(downloadName && { server_name: downloadName }) } : undefined,
+          paired ? { upload: uploadNode, download: downloadNode } : undefined,
+        );
       } else if (effectiveTransport === "grpc") {
         trObj.service_name = grpcServiceName.trim() || "grpc";
         if (grpcAuthority.trim()) trObj.authority = grpcAuthority.trim();
@@ -863,7 +807,7 @@ export function InboundEditorModal({
     const finalmaskObj = tcpMasks.length > 0 ? { tcp: tcpMasks } : {};
     const flowBytes = Math.max(0, Math.round((Number(totalFlowGb) || 0) * 1024 * 1024 * 1024));
     const tagVal =
-      remark.trim() || `in-${parsedPort}-${effectiveTransport}`;
+      editing?.tag || remark.trim() || `in-${parsedPort}-${effectiveTransport}`;
 
     return {
       tag: tagVal,
@@ -877,7 +821,7 @@ export function InboundEditorModal({
       traffic_limit_bytes: flowBytes,
       traffic_reset_strategy: trafficReset,
       expire_at: expireDate ? new Date(`${expireDate}T23:59:59Z`).toISOString() : null,
-      settings_json: JSON.stringify(settings),
+      settings_json: effectiveTransport === "worker-ws" ? "{}" : JSON.stringify(settings),
       tls_json: JSON.stringify(tlsObj),
       transport_json: JSON.stringify(trObj),
       sniff_enabled: sniffEnabled,
@@ -921,23 +865,21 @@ export function InboundEditorModal({
     tunnelTargetHost,
     tunnelTargetPort,
     clientUsername,
-    sni,
-    shortId,
-    dest,
-    fingerprint,
-    privateKey,
-    publicKey,
-    spiderX,
-    certPath,
-    keyPath,
-    alpn,
-    allowInsecure,
-    echEnabled,
+    uploadSecurity,
+    downloadSecurity,
+    separate,
+    xhttp,
     proxyProtocol,
     transportPath,
     transportHost,
     wsEarlyDataHeader,
     wsMaxEarlyData,
+    split,
+    paired,
+    uploadNode,
+    downloadNode,
+    downloadIp,
+    downloadName,
     xhttpMode,
     xhttpMaxPost,
     grpcServiceName,
@@ -955,6 +897,7 @@ export function InboundEditorModal({
     sockoptDialMode,
     tcpMasks,
     totalFlowGb,
+    editing?.tag,
     remark,
     listen,
     shareStrategy,
@@ -971,51 +914,58 @@ export function InboundEditorModal({
 
   useEffect(() => {
     if (!open) return;
+    let active = true;
     const timer = window.setTimeout(() => {
       void proxyApi
         .previewInbound(builtPayload)
-        .then(setPreview)
-        .catch(() => setPreview(null));
+        .then((result) => { if (active) setPreview(result); })
+        .catch(() => { if (active) setPreview(null); });
     }, 220);
-    return () => window.clearTimeout(timer);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [open, builtPayload]);
+
+  useEffect(() => {
+    if (errorMsg) contentRef.current?.parentElement?.scrollTo(0, 0);
+  }, [errorMsg]);
 
   const switchTab = (next: MainTab) => {
     const curIdx = MAIN_TABS.findIndex((t) => t.id === activeTab);
     const nextIdx = MAIN_TABS.findIndex((t) => t.id === next);
     setTabDir(nextIdx >= curIdx ? 1 : -1);
     setActiveTab(next);
+    contentRef.current?.parentElement?.scrollTo(0, 0);
   };
 
   const handleProtocolChange = (nextProto: string) => {
     setProtocol(nextProto);
+    if (transport === "worker-ws") setTransport("tcp");
     if (nextProto === "vless") {
       setTransport("tcp");
       if (!clientUuid) setClientUuid(randomUuid());
     } else if (nextProto === "vmess") {
-      setSecurity("none");
+      updateSecurity({ security: "none" });
       setTransport("ws");
       setTransportPath("/vmess");
       if (!clientUuid) setClientUuid(randomUuid());
     } else if (nextProto === "trojan" || nextProto === "any-tls" || nextProto === "naive") {
-      setSecurity("tls");
-      setAlpn("h2,http/1.1");
+      updateSecurity({ security: "tls", alpn: "h2,http/1.1" });
       if (!clientPassword) setClientPassword(randomPassword(20));
     } else if (nextProto === "shadowsocks") {
-      setSecurity("none");
+      updateSecurity({ security: "none" });
       setSsMethod("2022-blake3-aes-128-gcm");
       setClientPassword(randomBase64Key(16));
     } else if (nextProto === "hysteria2" || nextProto === "hysteria1") {
-      setSecurity("tls");
-      setAlpn("h3");
+      updateSecurity({ security: "tls", alpn: "h3" });
       if (!clientPassword) setClientPassword(randomPassword(20));
     } else if (nextProto === "tuic") {
-      setSecurity("tls");
-      setAlpn("h3");
+      updateSecurity({ security: "tls", alpn: "h3" });
       if (!clientUuid) setClientUuid(randomUuid());
       if (!clientPassword) setClientPassword(randomPassword(20));
     } else {
-      setSecurity("none");
+      updateSecurity({ security: "none" });
     }
   };
 
@@ -1070,21 +1020,6 @@ export function InboundEditorModal({
     }
   };
 
-  const handleGenerateRealityKeys = async () => {
-    setKeygenBusy(true);
-    try {
-      const res = await api.zurvanKeygenStructured("reality");
-      if (res.x25519_private) setPrivateKey(res.x25519_private);
-      if (res.x25519_public) setPublicKey(res.x25519_public);
-      if (res.reality_short_id) setShortId(res.reality_short_id);
-      toast.success(t("Generated REALITY X25519 keypair and Short ID"));
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("Key generation failed"));
-    } finally {
-      setKeygenBusy(false);
-    }
-  };
-
   const handleGenerateWgKeys = async () => {
     setKeygenBusy(true);
     try {
@@ -1113,26 +1048,12 @@ export function InboundEditorModal({
     }
   };
 
-  const handleRealityProbe = async () => {
-    setProbeBusy(true);
-    setProbeResult(null);
-    try {
-      const target = dest.trim() || "www.cloudflare.com:443";
-      const out = await api.zurvanRealityCheck(target);
-      setProbeResult(out.stdout || out.stderr || "Probe completed");
-    } catch (err) {
-      setProbeResult(err instanceof Error ? err.message : "Probe failed");
-    } finally {
-      setProbeBusy(false);
-    }
-  };
-
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     const parsedPort = Number(port);
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      setErrorMsg("Port must be between 1 and 65535.");
+      setErrorMsg(t("Port must be between 1 and 65535."));
       switchTab("basics");
       return;
     }
@@ -1141,23 +1062,100 @@ export function InboundEditorModal({
       security === "reality" &&
       (!privateKey.trim() || !publicKey.trim())
     ) {
-      setErrorMsg("REALITY requires Private Key and Public Key. Generate keys on the Security tab.");
+      setErrorMsg(t("REALITY requires a private key and a public key. Generate a keypair on the Security tab."));
       switchTab("security");
       return;
     }
 
+    if (supportsTransport(protocol) && transport === "xhttp") {
+      const up = tuningError(xhttp.upload);
+      const down = split && tuningError(xhttp.download);
+      if (up || down) {
+        setErrorMsg(t(up ? "Upload" : "Download") + " · " + t(up || down || ""));
+        switchTab("stream");
+        return;
+      }
+    }
+    if (split) {
+      if (vlessDecryption.trim() !== "none" || vlessEncryption.trim() !== "none") {
+        setErrorMsg(t("Set VLESS encryption to None for Split-IP."));
+        switchTab("protocol");
+        return;
+      }
+      if (!downloadIp.trim() || !shareHostOverride.trim() || shareHostOverride.trim() === downloadIp.trim() || shareStrategy !== "custom") {
+        setErrorMsg(t("Enter distinct upload and download IP addresses."));
+        switchTab("stream");
+        return;
+      }
+      if (paired && (!uploadNode || !downloadNode || uploadNode === downloadNode)) {
+        setErrorMsg(t("Select two different nodes for upload and download."));
+        switchTab("stream");
+        return;
+      }
+      const expectedListen = shareHostOverride.includes(":") ? "::" : "0.0.0.0";
+      if ((listen.trim() || "0.0.0.0") !== expectedListen && !(paired && listen.trim() === shareHostOverride.trim())) {
+        setErrorMsg(t("Set Listen to {address}.", { address: expectedListen }));
+        switchTab("basics");
+        return;
+      }
+      if (paired && xhttp.port.trim() && (!/^\d+$/.test(xhttp.port.trim()) || Number(xhttp.port) < 1 || Number(xhttp.port) > 65535)) {
+        setErrorMsg(t("Download port must be between 1 and 65535."));
+        switchTab("stream");
+        return;
+      }
+      if ([transportPath, paired ? xhttp.path : ""].some((path) => path.trim() && !/^\/[a-z0-9_./-]*$/i.test(path.trim()))) {
+        setErrorMsg(t("Start each path with / and use only letters, numbers, dots, slashes, underscores or hyphens."));
+        switchTab("stream");
+        return;
+      }
+      if (xhttpMaxPost && (!Number.isInteger(Number(xhttpMaxPost)) || Number(xhttpMaxPost) < 1 || Number(xhttpMaxPost) > 4194304)) {
+        setErrorMsg(t("Max POST bytes must be between 1 and 4194304."));
+        switchTab("stream");
+        return;
+      }
+      const up = securityError(uploadSecurity);
+      const down = separate && securityError(downloadSecurity);
+      if (up || down) {
+        setErrorMsg(t(up ? "Upload" : "Download") + " · " + t(up || down || ""));
+        switchTab("security");
+        return;
+      }
+      if (!separate && security === "reality" && downloadName && !sni.split(",").some((name) => name.trim() === downloadName)) {
+        setErrorMsg(t("Add the download SNI to the shared REALITY server names or use separate download security."));
+        switchTab("security");
+        return;
+      }
+    }
+
+    if (transport === "worker-ws") {
+      if (parsedPort !== 443 || allowAllUsers || shareStrategy !== "custom") {
+        setErrorMsg("Workers require port 443, a custom share host and explicit user assignments.");
+        switchTab("basics");
+        return;
+      }
+      if (!shareHostOverride.trim() || !/^\/[A-Za-z0-9_-]{1,96}$/.test(transportPath.trim()) || proxyProtocol) {
+        setErrorMsg("Enter the Worker hostname and a path such as /service. Disable Proxy Protocol.");
+        switchTab("stream");
+        return;
+      }
+      if (security !== "tls" || allowInsecure || !certPath.trim() || !keyPath.trim()) {
+        setErrorMsg("Set TLS, verify the certificate and provide the origin certificate and key paths.");
+        switchTab("security");
+        return;
+      }
+    }
+
     setSaving(true);
     try {
-      if (editing) {
-        await proxyApi.updateInbound(editing.id, builtPayload);
-        toast.success(
-          t("Inbound '{name}' updated and synced", { name: builtPayload.remark ?? builtPayload.tag }),
-        );
-      } else {
-        await proxyApi.createInbound(builtPayload);
-        toast.success(
-          t("Inbound '{name}' created and synced", { name: builtPayload.remark ?? builtPayload.tag }),
-        );
+      let savedId = editing?.id;
+      if (savedId) await proxyApi.updateInbound(savedId, builtPayload);
+      else savedId = (await proxyApi.createInbound(builtPayload)).id;
+      try {
+        if (paired) await targets.refresh();
+        else if (protocol === "vless") await targets.apply(savedId);
+        toast.success(targets.fa ? "اینباند ذخیره شد" : "Inbound saved");
+      } catch (failure) {
+        toast.error((targets.fa ? "اینباند ذخیره شد ولی تخصیص انجام نشد. در نودها دوباره تلاش کنید. " : "Inbound saved. Retry assignment in Nodes. ") + String(failure), {duration:10000});
       }
       onSaved();
       onClose();
@@ -1168,10 +1166,7 @@ export function InboundEditorModal({
     }
   };
 
-  const advancedEditorValue = useMemo(() => {
-    if (advancedSubTab === "toml") {
-      return preview?.zurvan_toml ?? "";
-    }
+  const advancedObject = useMemo(() => {
     const settingsObj = parseJsonObj(builtPayload.settings_json);
     const tlsObj = parseJsonObj(builtPayload.tls_json);
     const trObj = parseJsonObj(builtPayload.transport_json);
@@ -1181,43 +1176,43 @@ export function InboundEditorModal({
       destOverride: parseJsonArr<string>(builtPayload.sniff_protocols_json ?? "[]"),
     };
     if (advancedSubTab === "settings") {
-      return JSON.stringify(settingsObj, null, 2);
+      return settingsObj;
     }
     if (advancedSubTab === "stream") {
-      return JSON.stringify({ transport: trObj, tls: tlsObj }, null, 2);
+      return { transport: trObj, tls: tlsObj };
     }
     if (advancedSubTab === "sniffing") {
-      return JSON.stringify(sniffObj, null, 2);
+      return sniffObj;
     }
-    return JSON.stringify(
-      {
-        listen: builtPayload.listen,
-        port: builtPayload.port,
-        protocol: builtPayload.protocol,
-        tag: builtPayload.tag,
-        settings: settingsObj,
-        sniffing: sniffObj,
-        streamSettings: {
-          network: trObj.type ?? "tcp",
-          security: tlsObj.security ?? "none",
-          transport: trObj,
-          tls: tlsObj,
-        },
+    return {
+      listen: builtPayload.listen,
+      port: builtPayload.port,
+      protocol: builtPayload.protocol,
+      tag: builtPayload.tag,
+      settings: settingsObj,
+      sniffing: sniffObj,
+      streamSettings: {
+        network: trObj.type ?? "tcp",
+        security: tlsObj.security ?? "none",
+        transport: trObj,
+        tls: tlsObj,
       },
-      null,
-      2,
-    );
-  }, [advancedSubTab, builtPayload, preview]);
+    };
+  }, [advancedSubTab, builtPayload]);
+  const advancedEditorValue = useMemo(() => advancedSubTab === "toml"
+    ? maskToml(preview?.zurvan_toml ?? "")
+    : JSON.stringify(maskPreview(advancedObject), null, 2), [advancedSubTab, advancedObject, preview]);
 
   const applyRawJsonDraft = () => {
     if (!rawDraft) return;
     setRawJsonError(null);
     try {
-      const parsed = JSON.parse(rawDraft) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      const draft = JSON.parse(rawDraft) as Record<string, unknown>;
+      if (!draft || typeof draft !== "object" || Array.isArray(draft)) {
         setRawJsonError("JSON root must be an object.");
         return;
       }
+      const parsed = restorePreview(draft, advancedObject);
       if (advancedSubTab === "settings") {
         if (typeof parsed.decryption === "string") setVlessDecryption(parsed.decryption);
         if (typeof parsed.encryption === "string") setVlessEncryption(parsed.encryption);
@@ -1225,25 +1220,6 @@ export function InboundEditorModal({
         if (typeof parsed.password === "string") setClientPassword(parsed.password);
         if (typeof parsed.method === "string") setSsMethod(parsed.method);
         if (typeof parsed.uuid === "string") setClientUuid(parsed.uuid);
-      } else if (advancedSubTab === "stream") {
-        const tr = parsed.transport as Record<string, unknown> | undefined;
-        const tls = parsed.tls as Record<string, unknown> | undefined;
-        if (tr && typeof tr === "object") {
-          if (typeof tr.type === "string") setTransport(tr.type);
-          if (typeof tr.path === "string") setTransportPath(tr.path);
-          if (typeof tr.host === "string") setTransportHost(tr.host);
-          if (typeof tr.service_name === "string") setGrpcServiceName(tr.service_name);
-          if (typeof tr.mode === "string") setXhttpMode(tr.mode);
-        }
-        if (tls && typeof tls === "object") {
-          if (tls.security === "none" || tls.security === "tls" || tls.security === "reality") {
-            setSecurity(tls.security);
-          }
-          if (typeof tls.server_name === "string") setSni(tls.server_name);
-          if (typeof tls.dest === "string") setDest(tls.dest);
-          if (typeof tls.public_key === "string") setPublicKey(tls.public_key);
-          if (typeof tls.private_key === "string") setPrivateKey(tls.private_key);
-        }
       } else if (advancedSubTab === "sniffing") {
         if (typeof parsed.enabled === "boolean") setSniffEnabled(parsed.enabled);
         if (typeof parsed.overrideDestination === "boolean") {
@@ -1261,27 +1237,23 @@ export function InboundEditorModal({
           if (typeof s.flow === "string") setFlow(s.flow);
         }
       }
+      const stream = advancedSubTab === "stream" ? parsed : parsed.streamSettings as Record<string, unknown> | undefined;
+      if (stream && (advancedSubTab === "stream" || advancedSubTab === "all")) {
+        const tr = stream.transport as Record<string, unknown> | undefined;
+        const tls = stream.tls as Record<string, unknown> | undefined;
+        if (tr && typeof tr === "object") {
+          if (typeof tr.type === "string") setTransport(tr.type);
+          setTransportPath(typeof tr.path === "string" ? tr.path : "/");
+          setTransportHost(typeof tr.host === "string" ? tr.host : "");
+          if (typeof tr.service_name === "string") setGrpcServiceName(tr.service_name);
+          loadXhttp(tr);
+        }
+        if (tls && typeof tls === "object") loadSecurity(tls);
+      }
       setRawDraft(null);
       toast.success(t("Applied JSON edits to inbound form"));
     } catch (err) {
       setRawJsonError(err instanceof Error ? err.message : t("Invalid JSON"));
-    }
-  };
-
-  const handleGenerateSelfSignedCert = async () => {
-    const domain = sni.trim() || "localhost";
-    try {
-      const created = await proxyApi.createCertificate({
-        domain,
-        provider: "self_signed",
-        auto_renew: false,
-      });
-      setCertPath(`/var/lib/didvan/certs/inbound-${domain}.crt`);
-      setKeyPath(`/var/lib/didvan/certs/inbound-${domain}.key`);
-      setSelectedCertId(created.id);
-      toast.success(t("Created self-signed certificate for {domain}", { domain }));
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("Certificate creation failed"));
     }
   };
 
@@ -1312,7 +1284,7 @@ export function InboundEditorModal({
           >
             <div className="flex items-center justify-between px-6 pt-5 pb-3">
               <h2 className="text-base font-semibold tracking-tight text-[#FDFDFD]">
-                {editing ? "Edit Inbound" : "Add Inbound"}
+                {t(editing ? "Edit Inbound" : "Add Inbound")}
               </h2>
               <button
                 type="button"
@@ -1323,7 +1295,7 @@ export function InboundEditorModal({
               </button>
             </div>
 
-            <div className="flex items-center gap-1 border-b border-[#6E6E6E]/25 px-6">
+            <div className="grid shrink-0 grid-cols-3 items-center gap-1 border-b border-[#6E6E6E]/25 px-3 sm:flex sm:px-6">
               {MAIN_TABS.map((tab) => {
                 const isActive = activeTab === tab.id;
                 return (
@@ -1331,11 +1303,11 @@ export function InboundEditorModal({
                     key={tab.id}
                     type="button"
                     onClick={() => switchTab(tab.id)}
-                    className={`relative px-3.5 py-2.5 text-[13px] font-medium transition-colors duration-150 ${
+                    className={`relative px-1 py-2 text-xs font-medium transition-colors duration-150 sm:px-3.5 sm:py-2.5 sm:text-[13px] ${
                       isActive ? "text-[#007BB5]" : "text-[#FDFDFD]/70 hover:text-[#FDFDFD]"
                     }`}
                   >
-                    {tab.label}
+                    {t(tab.label)}
                     {isActive && (
                       <motion.div
                         layoutId="inbound-tab-underline"
@@ -1352,8 +1324,6 @@ export function InboundEditorModal({
               {(() => {
                 const maxBodyHeight =
                   typeof window !== "undefined" ? Math.max(320, window.innerHeight - 240) : 640;
-                const needsScroll =
-                  typeof measuredHeight === "number" && measuredHeight > maxBodyHeight;
                 const targetHeight =
                   measuredHeight === "auto"
                     ? "auto"
@@ -1362,9 +1332,9 @@ export function InboundEditorModal({
                   <motion.div
                     animate={{ height: targetHeight }}
                     transition={{ type: "spring", stiffness: 360, damping: 34, mass: 0.9 }}
-                    className={needsScroll ? "overflow-y-auto overflow-x-hidden" : "overflow-hidden"}
+                    className="overflow-y-auto overflow-x-hidden"
                   >
-                    <div ref={contentRef} className="px-6 py-5">
+                    <div ref={contentRef} className="px-4 py-5 sm:px-6">
                 {errorMsg && (
                   <div className="mb-4">
                     <InlineAlert message={errorMsg} onDismiss={() => setErrorMsg(null)} />
@@ -1404,6 +1374,7 @@ export function InboundEditorModal({
                           hint="IP interface to bind. Leave blank to listen on all interfaces (0.0.0.0)."
                         >
                           <Input
+                            dir="ltr"
                             value={listen}
                             onChange={(e) => setListen(e.target.value)}
                             placeholder="Leave blank to listen on all IPs"
@@ -1423,6 +1394,7 @@ export function InboundEditorModal({
                         {shareStrategy === "custom" && (
                           <FormRow label="Custom Share Host">
                             <Input
+                              dir="ltr"
                               value={shareHostOverride}
                               onChange={(e) => setShareHostOverride(e.target.value)}
                               placeholder="tun02.example.com"
@@ -1441,10 +1413,11 @@ export function InboundEditorModal({
                             className="w-32 font-mono"
                           />
                         </FormRow>
-                        <FormRow label="Port">
+                        <FormRow label={t(split ? "Upload Port" : "Port")}>
                           <div className="flex items-center gap-2">
                             <Input
                               type="number"
+                              dir="ltr"
                               value={port}
                               onChange={(e) => setPort(e.target.value)}
                               className="w-40 font-mono"
@@ -1489,12 +1462,18 @@ export function InboundEditorModal({
                         >
                           <Switch checked={allowAllUsers} onCheckedChange={setAllowAllUsers} />
                         </FormRow>
+                        {protocol === "vless" && !paired && targets.field}
                       </>
                     )}
 
                     {activeTab === "protocol" && (
                       <>
-                        {protocol === "vless" && (
+                        {protocol === "vless" && transport === "worker-ws" && (
+                          <p className="text-sm text-muted-foreground">
+                            Assign each subscriber explicitly. Worker inbounds use standard VLESS without a default user or Vision.
+                          </p>
+                        )}
+                        {protocol === "vless" && transport !== "worker-ws" && (
                           <>
                             <FormRow
                               label="VLESS Encryption"
@@ -2118,17 +2097,51 @@ export function InboundEditorModal({
                           </div>
                         ) : (
                           <>
-                            <FormRow label="Transmission">
+                            <FormRow label={t("Transmission")}>
                               <AppSelect
                                 value={transport}
                                 onValueChange={(v) => {
                                   setTransport(v);
+                                  if (v === "worker-ws") {
+                                    setPort("443");
+                                    setShareStrategy("custom");
+                                    setTransportPath("/service");
+                                    setAllowAllUsers(false);
+                                    setProxyProtocol(false);
+                                    updateSecurity({ security: "tls", allowInsecure: false, alpn: "http/1.1", sni: shareHostOverride.trim() });
+                                  }
                                   setHttpObfuscation(v === "tcp-http");
                                 }}
-                                options={TRANSMISSIONS}
+                                options={TRANSMISSIONS.filter(
+                                  (option) => protocol === "vless" || option.value !== "worker-ws",
+                                )}
                               />
                             </FormRow>
-                            <FormRow label="Proxy Protocol">
+                            {transport === "worker-ws" && (
+                              <>
+                                <FormRow label="Worker Host">
+                                  <Input
+                                    value={shareHostOverride}
+                                    placeholder="edge.example.com"
+                                    onChange={(e) => {
+                                      setShareHostOverride(e.target.value);
+                                      updateSecurity({ sni: e.target.value });
+                                    }}
+                                  />
+                                </FormRow>
+                                <FormRow label="Worker Path">
+                                  <Input
+                                    value={transportPath}
+                                    onChange={(e) => setTransportPath(e.target.value)}
+                                  />
+                                </FormRow>
+                                <p className="text-sm text-muted-foreground">
+                                  Configure the origin certificate and shared secret on the server.
+                                  Client SNI follows the Worker host.
+                                </p>
+                              </>
+                            )}
+                            <FormRow label={t("Proxy Protocol")}>
                               <Switch
                                 checked={proxyProtocol}
                                 onCheckedChange={setProxyProtocol}
@@ -2149,16 +2162,20 @@ export function InboundEditorModal({
                               (transport === "tcp" && httpObfuscation) ||
                               transport === "meek") && (
                               <>
-                                <FormRow label="Path">
+                                <FormRow label={t(split ? "Upload Path" : "Path")}>
                                   <Input
+                                    dir="ltr"
+                                    aria-label={t(split ? "Upload Path" : "Path")}
                                     value={transportPath}
                                     onChange={(e) => setTransportPath(e.target.value)}
                                     placeholder="/"
                                     className="font-mono"
                                   />
                                 </FormRow>
-                                <FormRow label="Host Header">
+                                <FormRow label={t(split ? "Upload Host Header" : "Host Header")}>
                                   <Input
+                                    dir="ltr"
+                                    aria-label={t(split ? "Upload Host Header" : "Host Header")}
                                     value={transportHost}
                                     onChange={(e) => setTransportHost(e.target.value)}
                                     placeholder="cdn.example.com"
@@ -2190,7 +2207,116 @@ export function InboundEditorModal({
                             )}
                             {transport === "xhttp" && (
                               <>
-                                <FormRow label="XHTTP Mode">
+                                {protocol === "vless" && (
+                                  <FormRow label="Split-IP">
+                                    <Switch aria-label="Split-IP" checked={splitIp} onCheckedChange={(enabled) => {
+                                      setSplitIp(enabled);
+                                      if (enabled) {
+                                        setXhttpMode("stream-up");
+                                        setShareStrategy("custom");
+                                        updateSecurity({
+                                          allowInsecure: false,
+                                          alpn: "h2",
+                                          security: security === "none" ? "reality" : security,
+                                        });
+                                      }
+                                    }} />
+                                  </FormRow>
+                                )}
+                                <AnimatePresence initial={false}>
+                                {split && (
+                                  <motion.div
+                                    initial={{ opacity: 0, y: 4 }}
+                                    animate={{ opacity: 1, y: 0 }}
+                                    exit={{ opacity: 0 }}
+                                    transition={{ duration: 0.15, ease: EASE_OUT }}
+                                    className="space-y-3"
+                                  >
+                                    <FormRow label={t("Two Separate Nodes")}>
+                                      <Switch aria-label={t("Two Separate Nodes")} checked={twoNodes} disabled={!targets.writable || (!twoNodes && targets.items.length < 2)}
+                                        onCheckedChange={(enabled) => {
+                                          setTwoNodes(enabled);
+                                          if (enabled) {
+                                            targets.reset();
+                                            const first = targets.items.find((n) => n.is_local) ?? targets.items[0];
+                                            setUploadNode(first?.id ?? "");
+                                            setDownloadNode(targets.items.find((n) => n.id !== first?.id)?.id ?? "");
+                                          }
+                                        }} />
+                                    </FormRow>
+                                    {paired && (
+                                      <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.15, ease: EASE_OUT }} className="space-y-3">
+                                        <FormRow label={targets.fa ? "نود آپلود و سهمیه" : "Upload & Quota"}>
+                                          <AppSelect value={uploadNode} onValueChange={(id) => {
+                                            if (id === downloadNode) setDownloadNode(uploadNode);
+                                            setUploadNode(id);
+                                          }} options={nodeOptions} />
+                                        </FormRow>
+                                        <FormRow label={targets.fa ? "نود دانلود" : "Download Node"}>
+                                          <AppSelect value={downloadNode} onValueChange={setDownloadNode}
+                                            options={nodeOptions.filter((o) => o.value !== uploadNode)} />
+                                        </FormRow>
+                                      </motion.div>
+                                    )}
+                                    <p className="text-xs text-[#FDFDFD]/70">
+                                      {paired
+                                        ? targets.fa ? `نود دانلود باید به IP آپلود روی پورت ${port} دسترسی داشته باشد. سهمیه فقط روی نود آپلود است.` : `Download must reach the upload IP on port ${port}. Assign users to the upload node only.`
+                                        : targets.fa ? `هر دو IP باید به یک اینباند روی پورت ${port} برسند. برای جفت مستقل، دو نود مدیریت‌شده لازم است.` : `Both addresses must reach this listener on port ${port}. Pairing requires two managed nodes.`}
+                                    </p>
+                                    <div className="grid gap-3 text-[13px] sm:grid-cols-2">
+                                      <label className="min-w-0 space-y-1.5">
+                                        <span>{t("Upload IP")}</span>
+                                        <Input dir="ltr" value={shareHostOverride} onChange={(e) => {
+                                          setShareStrategy("custom");
+                                          setShareHostOverride(e.target.value);
+                                        }} placeholder="192.0.2.10" className="font-mono" />
+                                      </label>
+                                      <label className="min-w-0 space-y-1.5">
+                                        <span>{t("Download IP")}</span>
+                                        <Input dir="ltr" value={downloadIp} onChange={(e) => setDownloadIp(e.target.value)} placeholder="192.0.2.11" className="font-mono" />
+                                      </label>
+                                      {paired && (
+                                        <>
+                                          <label className="min-w-0 space-y-1.5">
+                                            <span>{t("Download Port")}</span>
+                                            <Input dir="ltr" inputMode="numeric" value={xhttp.port} onChange={(e) => setXhttp({ ...xhttp, port: e.target.value })}
+                                              placeholder={port} className="font-mono" />
+                                          </label>
+                                          <label className="min-w-0 space-y-1.5">
+                                            <span>{t("Download Path")}</span>
+                                            <Input dir="ltr" value={xhttp.path} onChange={(e) => setXhttp({ ...xhttp, path: e.target.value })}
+                                              placeholder={transportPath || "/"} className="font-mono" />
+                                          </label>
+                                        </>
+                                      )}
+                                      <label className="min-w-0 space-y-1.5">
+                                        <span>{t("Download Host Header")}</span>
+                                        <Input dir="ltr" value={xhttp.host} onChange={(e) => setXhttp({ ...xhttp, host: e.target.value })}
+                                          placeholder={(!separate && transportHost) || downloadName || (!separate && sni.split(",")[0]) || "cdn.example.com"}
+                                          className="font-mono" />
+                                      </label>
+                                      <label className="min-w-0 space-y-1.5">
+                                        <span>{t("Download SNI")}</span>
+                                        <Input dir="ltr" value={separate ? downloadName : downloadSni}
+                                          readOnly={separate} onChange={(e) => setDownloadSni(e.target.value)}
+                                          placeholder={separate ? t("Set in Security") : sni.split(",")[0] || t("Use upload SNI")}
+                                          className="font-mono" />
+                                      </label>
+                                    </div>
+                                    {paired && (
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <p className="text-xs text-[#FDFDFD]/70">
+                                          {t("Blank download port and path use the upload values.")}
+                                        </p>
+                                        <Button type="button" size="sm" variant="secondary" onClick={() => switchTab("security")}>
+                                          {t(separate ? "Edit Download Security" : "Configure Security")}
+                                        </Button>
+                                      </div>
+                                    )}
+                                  </motion.div>
+                                )}
+                                </AnimatePresence>
+                                <FormRow label={t("XHTTP Mode")}>
                                   <AppSelect
                                     value={xhttpMode}
                                     onValueChange={setXhttpMode}
@@ -2199,18 +2325,20 @@ export function InboundEditorModal({
                                       { value: "packet-up", label: "Packet Up" },
                                       { value: "stream-up", label: "Stream Up" },
                                       { value: "stream-one", label: "Stream One" },
-                                    ]}
+                                    ].filter((o) => !splitIp || protocol !== "vless" || ["stream-up","packet-up"].includes(o.value))}
                                   />
                                 </FormRow>
-                                <FormRow label="Max POST Bytes">
+                                <FormRow label={t("Max POST Bytes")}>
                                   <Input
                                     type="number"
+                                    dir="ltr"
                                     value={xhttpMaxPost}
                                     onChange={(e) => setXhttpMaxPost(e.target.value)}
                                     placeholder="1000000"
                                     className="w-44 font-mono"
                                   />
                                 </FormRow>
+                                <XhttpFields draft={xhttp} change={setXhttp} split={split} />
                               </>
                             )}
                             {transport === "grpc" && (
@@ -2375,220 +2503,55 @@ export function InboundEditorModal({
                           </div>
                         ) : (
                           <>
-                            <FormRow label="Security">
-                              <div className="inline-flex rounded-lg border border-[#6E6E6E]/35 bg-[#161616] p-0.5">
-                                {(
-                                  [
-                                    { id: "none", label: "None" },
-                                    { id: "tls", label: "TLS" },
-                                    ...(supportsReality(protocol)
-                                      ? [{ id: "reality", label: "Reality" }]
-                                      : []),
-                                  ] as { id: SecurityMode; label: string }[]
-                                ).map((opt) => {
-                                  const active = security === opt.id;
-                                  return (
-                                    <button
-                                      key={opt.id}
-                                      type="button"
-                                      onClick={() => setSecurity(opt.id)}
-                                      className={`relative rounded-md px-4 py-1.5 text-xs font-medium transition-colors duration-150 ${
-                                        active
-                                          ? "text-[#FDFDFD]"
-                                          : "text-[#6E6E6E] hover:text-[#FDFDFD]"
-                                      }`}
+                            <SecurityFields
+                              title={t(separate ? "Upload Security" : split ? "Shared Security" : "Security")}
+                              fields={uploadSecurity}
+                              change={setUploadSecurity}
+                              split={split}
+                              reality={supportsReality(protocol)}
+                              workerHost={transport === "worker-ws" ? shareHostOverride : undefined}
+                            />
+                            {paired && (
+                              <div className="space-y-3 border-t border-[#6E6E6E]/30 pt-4">
+                                <label className="flex items-center justify-between gap-3 text-[13px] font-medium">
+                                  {t("Separate Download Security")}
+                                  <Switch checked={independent} onCheckedChange={(enabled) => {
+                                    setIndependent(enabled);
+                                    if (enabled && downloadSecurity.security === "none") {
+                                      setDownloadSecurity({
+                                        ...downloadSecurity,
+                                        security: security === "tls" ? "tls" : "reality",
+                                        sni: downloadSni.trim(),
+                                        dest: downloadSni.trim() ? downloadSni.trim() + ":443" : "",
+                                        alpn: "h2",
+                                      });
+                                    }
+                                  }} />
+                                </label>
+                                <p className="text-xs text-[#FDFDFD]/70">
+                                  {t(separate
+                                    ? "The first server name below sets the download SNI."
+                                    : "Both nodes use the same certificate or REALITY keypair. Enable this to give the download node its own credentials.")}
+                                </p>
+                                <AnimatePresence initial={false}>
+                                  {separate && (
+                                    <motion.div
+                                      initial={{ opacity: 0, y: 4 }}
+                                      animate={{ opacity: 1, y: 0 }}
+                                      exit={{ opacity: 0 }}
+                                      transition={{ duration: 0.15, ease: EASE_OUT }}
                                     >
-                                      {active && (
-                                        <motion.div
-                                          layoutId="inbound-security-pill"
-                                          transition={SPRING_RAIL}
-                                          className="absolute inset-0 rounded-md bg-[#007BB5]"
-                                        />
-                                      )}
-                                      <span className="relative z-10">{opt.label}</span>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </FormRow>
-
-                            {security === "tls" && (
-                              <>
-                                <FormRow label="Certificate Vault">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <div className="min-w-[200px] flex-1">
-                                      <AppSelect
-                                        value={selectedCertId}
-                                        onValueChange={(val) => {
-                                          setSelectedCertId(val);
-                                          const found = (certificates ?? []).find(
-                                            (c) => c.id === val,
-                                          );
-                                          if (found) {
-                                            setSni(found.domain);
-                                            setCertPath(
-                                              `/var/lib/didvan/certs/${found.domain}.crt`,
-                                            );
-                                            setKeyPath(
-                                              `/var/lib/didvan/certs/${found.domain}.key`,
-                                            );
-                                          }
-                                        }}
-                                        options={[
-                                          { value: "manual", label: "Auto / Manual Paths" },
-                                          ...(certificates ?? []).map((c) => ({
-                                            value: c.id,
-                                            label: `${c.domain} (${c.provider})`,
-                                          })),
-                                        ]}
+                                      <SecurityFields
+                                        title={t("Download Security")}
+                                        fields={downloadSecurity}
+                                        change={setDownloadSecurity}
+                                        split
+                                        reality
                                       />
-                                    </div>
-                                    <Button
-                                      type="button"
-                                      variant="secondary"
-                                      onClick={() => void handleGenerateSelfSignedCert()}
-                                    >
-                                      <ShieldCheck className="h-3.5 w-3.5" />
-                                      Self-Signed
-                                    </Button>
-                                  </div>
-                                </FormRow>
-                                <FormRow label="SNI (Server Name)">
-                                  <Input
-                                    value={sni}
-                                    onChange={(e) => setSni(e.target.value)}
-                                    placeholder="proxy.example.com"
-                                    className="font-mono"
-                                  />
-                                </FormRow>
-                                <FormRow label="uTLS Fingerprint">
-                                  <AppSelect
-                                    value={fingerprint}
-                                    onValueChange={setFingerprint}
-                                    options={FINGERPRINTS}
-                                  />
-                                </FormRow>
-                                <FormRow label="ALPN">
-                                  <Input
-                                    value={alpn}
-                                    onChange={(e) => setAlpn(e.target.value)}
-                                    placeholder="h2,http/1.1"
-                                    className="font-mono"
-                                  />
-                                </FormRow>
-                                <FormRow
-                                  label="Certificate Path"
-                                  hint="Leave blank to auto-generate a self-signed certificate."
-                                >
-                                  <Input
-                                    value={certPath}
-                                    onChange={(e) => setCertPath(e.target.value)}
-                                    placeholder="Auto-generated if empty"
-                                    className="font-mono text-xs"
-                                  />
-                                </FormRow>
-                                <FormRow label="Key Path">
-                                  <Input
-                                    value={keyPath}
-                                    onChange={(e) => setKeyPath(e.target.value)}
-                                    placeholder="Auto-generated if empty"
-                                    className="font-mono text-xs"
-                                  />
-                                </FormRow>
-                                <FormRow label="Allow Insecure">
-                                  <Switch
-                                    checked={allowInsecure}
-                                    onCheckedChange={setAllowInsecure}
-                                  />
-                                </FormRow>
-                                <FormRow label="Encrypted ClientHello (ECH)">
-                                  <Switch checked={echEnabled} onCheckedChange={setEchEnabled} />
-                                </FormRow>
-                              </>
-                            )}
-
-                            {security === "reality" && (
-                              <>
-                                <FormRow label="Target / Dest">
-                                  <div className="flex items-center gap-2">
-                                    <Input
-                                      value={dest}
-                                      onChange={(e) => setDest(e.target.value)}
-                                      placeholder="www.cloudflare.com:443"
-                                      className="font-mono"
-                                    />
-                                    <Button
-                                      type="button"
-                                      variant="secondary"
-                                      onClick={() => void handleRealityProbe()}
-                                      disabled={probeBusy}
-                                    >
-                                      <Radar className="h-3.5 w-3.5" />
-                                      Probe
-                                    </Button>
-                                  </div>
-                                </FormRow>
-                                {probeResult && (
-                                  <pre className="max-h-28 overflow-auto rounded-lg border border-[#6E6E6E]/25 bg-[#161616] p-3 font-mono text-[11px] text-[#FDFDFD]/85">
-                                    {probeResult}
-                                  </pre>
-                                )}
-                                <FormRow label="Server Names (SNI)">
-                                  <Input
-                                    value={sni}
-                                    onChange={(e) => setSni(e.target.value)}
-                                    placeholder="www.cloudflare.com"
-                                    className="font-mono"
-                                  />
-                                </FormRow>
-                                <FormRow label="uTLS Fingerprint">
-                                  <AppSelect
-                                    value={fingerprint}
-                                    onValueChange={setFingerprint}
-                                    options={FINGERPRINTS}
-                                  />
-                                </FormRow>
-                                <FormRow label="Private Key">
-                                  <Input
-                                    value={privateKey}
-                                    onChange={(e) => setPrivateKey(e.target.value)}
-                                    className="font-mono text-xs"
-                                  />
-                                </FormRow>
-                                <FormRow label="Public Key">
-                                  <Input
-                                    value={publicKey}
-                                    onChange={(e) => setPublicKey(e.target.value)}
-                                    className="font-mono text-xs"
-                                  />
-                                </FormRow>
-                                <FormRow label="Short IDs">
-                                  <Input
-                                    value={shortId}
-                                    onChange={(e) => setShortId(e.target.value)}
-                                    placeholder="a1b2c3d4"
-                                    className="font-mono text-xs"
-                                  />
-                                </FormRow>
-                                <FormRow label="SpiderX">
-                                  <Input
-                                    value={spiderX}
-                                    onChange={(e) => setSpiderX(e.target.value)}
-                                    placeholder="/"
-                                    className="font-mono text-xs"
-                                  />
-                                </FormRow>
-                                <FormRow label="Keypair">
-                                  <Button
-                                    type="button"
-                                    onClick={() => void handleGenerateRealityKeys()}
-                                    disabled={keygenBusy}
-                                  >
-                                    <KeyRound className="h-3.5 w-3.5" />
-                                    Get New Keys
-                                  </Button>
-                                </FormRow>
-                              </>
+                                    </motion.div>
+                                  )}
+                                </AnimatePresence>
+                              </div>
                             )}
                           </>
                         )}
@@ -2641,11 +2604,11 @@ export function InboundEditorModal({
                             Inbound JSON & Zurvan TOML
                           </h3>
                           <p className="text-xs text-[#6E6E6E]">
-                            Full inbound object and compiled Zurvan Core Build 82 configuration.
+                            {t("Private keys are hidden. Use the Security tab to change them.")}
                           </p>
                         </div>
-                        <div className="flex items-center justify-between gap-2 border-b border-[#6E6E6E]/25">
-                          <div className="flex items-center gap-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#6E6E6E]/25">
+                          <div className="flex flex-wrap items-center gap-1">
                             {ADVANCED_SUB_TABS.map((st) => {
                               const active = advancedSubTab === st.id;
                               return (
@@ -2663,7 +2626,7 @@ export function InboundEditorModal({
                                       : "text-[#FDFDFD]/70 hover:text-[#FDFDFD]"
                                   }`}
                                 >
-                                  {st.label}
+                                  {t(st.label)}
                                   {active && (
                                     <motion.div
                                       layoutId="inbound-advanced-subtab"
@@ -2690,25 +2653,27 @@ export function InboundEditorModal({
                           <div className="text-xs text-[#F08700]">{rawJsonError}</div>
                         )}
                         <div className="overflow-hidden rounded-lg border border-[#6E6E6E]/25 bg-[#161616]">
-                          <Editor
-                            height="300px"
-                            language={advancedSubTab === "toml" ? "ini" : "json"}
-                            theme="vs-dark"
-                            value={rawDraft ?? advancedEditorValue}
-                            onChange={(val) => {
-                              if (advancedSubTab !== "toml") {
-                                setRawDraft(val ?? "");
-                              }
-                            }}
-                            options={{
-                              readOnly: advancedSubTab === "toml",
-                              minimap: { enabled: false },
-                              fontSize: 12,
-                              fontFamily: "Geist Mono, monospace",
-                              scrollBeyondLastLine: false,
-                              lineNumbersMinChars: 3,
-                            }}
-                          />
+                          <Suspense fallback={<div className="h-[300px] w-full animate-pulse bg-[#161616]" />}>
+                            <MonacoCodeEditor
+                              height="300px"
+                              language={advancedSubTab === "toml" ? "ini" : "json"}
+                              theme="vs-dark"
+                              value={rawDraft ?? advancedEditorValue}
+                              onChange={(val) => {
+                                if (advancedSubTab !== "toml") {
+                                  setRawDraft(val ?? "");
+                                }
+                              }}
+                              options={{
+                                readOnly: advancedSubTab === "toml",
+                                minimap: { enabled: false },
+                                fontSize: 12,
+                                fontFamily: "Geist Mono, monospace",
+                                scrollBeyondLastLine: false,
+                                lineNumbersMinChars: 3,
+                              }}
+                            />
+                          </Suspense>
                         </div>
                       </div>
                     )}
@@ -2725,7 +2690,7 @@ export function InboundEditorModal({
                     <span className="shrink-0 text-[11px] font-semibold text-[#6E6E6E] uppercase">
                       Preview URI
                     </span>
-                    <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-[#FDFDFD]/90">
+                    <code dir="ltr" className="min-w-0 flex-1 truncate font-mono text-[11px] text-[#FDFDFD]/90">
                       {preview.sample_share_uri}
                     </code>
                     <button
@@ -2745,10 +2710,10 @@ export function InboundEditorModal({
                 )}
                 <div className="flex items-center justify-end gap-2">
                   <Button type="button" variant="secondary" onClick={onClose}>
-                    Close
+                    {t("Close")}
                   </Button>
                   <Button type="submit" disabled={saving}>
-                    {saving ? "Syncing..." : editing ? "Save & Sync" : "Create"}
+                    {t(saving ? "Syncing..." : editing ? "Save & Sync" : "Create")}
                   </Button>
                 </div>
               </div>

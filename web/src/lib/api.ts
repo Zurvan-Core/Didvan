@@ -1,4 +1,3 @@
-
 export type QualityControlWindow = "24h" | "7d" | "30d" | "all";
 
 export interface QualityControlReport {
@@ -252,6 +251,12 @@ export function getBasePath(): string {
   return raw.endsWith("/") ? raw.slice(0, -1) : raw;
 }
 
+export function publicPortalUrl(token: string): string {
+  const panel = getBasePath();
+  const route = panel === "/portal" || panel.startsWith("/portal/") ? "sub" : "portal";
+  return `${window.location.origin}/${route}/${encodeURIComponent(token)}`;
+}
+
 export function stripBasePath(pathname: string): string {
   const base = getBasePath();
   if (!base) {
@@ -264,6 +269,17 @@ export function stripBasePath(pathname: string): string {
     return pathname.slice(base.length) || "/";
   }
   return pathname || "/";
+}
+
+async function responseError(resp: Response): Promise<string> {
+  const fallback = `HTTP ${resp.status}`;
+  const text = (await resp.text()).trim();
+  try {
+    const message = JSON.parse(text)?.message;
+    return typeof message === "string" && message.trim() ? message : fallback;
+  } catch {
+    return text && text.length <= 512 && !text.includes("<") && text !== "svg" ? text : fallback;
+  }
 }
 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -282,15 +298,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   });
 
   if (!resp.ok) {
-    let message = `HTTP ${resp.status}`;
-    try {
-      const err = (await resp.json()) as { message?: string };
-      if (err.message) message = err.message;
-    } catch {
-      const txt = await resp.text();
-      if (txt) message = txt;
-    }
-    throw new Error(message);
+    throw new Error(await responseError(resp));
   }
 
   if (resp.status === 204) {
@@ -299,8 +307,60 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   return (await resp.json()) as T;
 }
 
+export interface PermissionsResponse {
+  is_super_admin: boolean;
+  role: AdminRole;
+  permissions: Record<string, "none" | "read" | "write">;
+}
+
+export interface GeoFileEntry {
+  tag: string;
+  format: string;
+  source_type: string;
+  source_url: string | null;
+  local_path: string;
+  rule_count: number;
+  exists: boolean;
+  size_bytes: number;
+  updated_at: string | null;
+}
+
+export interface NodeVersionEntry {
+  node_id: string;
+  node_name: string;
+  status: string;
+  agent_version: string | null;
+  core_version: string | null;
+}
+
+export interface GeoFilesResponse {
+  local_core_version: string;
+  binary_path: string;
+  rule_sets: GeoFileEntry[];
+  node_versions: NodeVersionEntry[];
+}
+
+export interface RefreshGeoFilesResponse {
+  refreshed: number;
+  skipped: number;
+  errors: string[];
+}
+
+export interface NodeProbeResult {
+  id: string;
+  name: string;
+  address: string;
+  api_port: number;
+  is_local: boolean;
+  reachable: boolean;
+  latency_ms: number | null;
+  status: string;
+  error: string | null;
+}
+
 export const api = {
   authStatus: () => apiFetch<AuthStatusResponse>("/auth/status"),
+  myPermissions: () => apiFetch<PermissionsResponse>("/auth/permissions"),
   setup: (username: string, password: string) =>
     apiFetch<LoginResponse>("/auth/setup", {
       method: "POST",
@@ -347,6 +407,14 @@ export const api = {
   zurvanKillSession: (id: number) =>
     apiFetch<void>(`/zurvan/sessions/${id}`, { method: "DELETE" }),
   zurvanSelectors: () => apiFetch<SelectorEntry[]>("/zurvan/selectors"),
+  zurvanLogs: (level?: string, limit = 150) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (level && level !== "all") params.set("level", level);
+    return apiFetch<StreamLogEntry[]>(`/zurvan/logs?${params.toString()}`);
+  },
+  zurvanGeofiles: () => apiFetch<GeoFilesResponse>("/zurvan/geofiles"),
+  zurvanRefreshGeofiles: () =>
+    apiFetch<RefreshGeoFilesResponse>("/zurvan/geofiles/refresh", { method: "POST" }),
   zurvanSwitchSelector: (group: string, target: string) =>
     apiFetch<void>(`/zurvan/selectors/${encodeURIComponent(group)}`, {
       method: "PUT",
@@ -450,6 +518,7 @@ export interface InboundRecord {
 }
 
 export interface InboundGroupRecord {
+  is_disabled: boolean;
   id: string;
   name: string;
   description: string;
@@ -462,6 +531,7 @@ export interface InboundGroupRecord {
 }
 
 export interface UpsertInboundGroupRequest {
+  is_disabled?: boolean;
   name: string;
   description: string;
   inbound_ids: string[];
@@ -496,6 +566,7 @@ export interface UpsertInboundRequest {
 export interface OutboundRecord {
   id: string;
   node_id: string;
+  node_ids?: string[];
   tag: string;
   protocol: string;
   settings_json: string;
@@ -509,6 +580,7 @@ export interface UpsertOutboundRequest {
   protocol: string;
   settings_json: string;
   is_default: boolean;
+  node_ids?: string[];
 }
 
 export interface CertificateView {
@@ -534,12 +606,22 @@ export interface RuleSetRecord {
 export interface RoutingRuleRecord {
   id: string;
   node_id: string;
+  node_ids?: string[];
   priority: number;
   name: string;
   match_json: string;
   outbound_tag: string;
   is_enabled: boolean;
   created_at: string;
+}
+
+export interface UpsertRoutingRuleRequest {
+  priority: number;
+  name: string;
+  match_json: string;
+  outbound_tag: string;
+  is_enabled: boolean;
+  node_ids?: string[];
 }
 
 export interface DnsServerEntry {
@@ -612,59 +694,15 @@ export interface PublicSubPortalData {
   online_nodes: number;
   sub_url: string;
   uris: ShareUriItem[];
+  profile_title?: string;
+  support_url?: string;
+  profile_web_page_url?: string;
+  announce?: string;
+  device_limit?: number;
+  registered_devices?: number;
 }
 
 export const proxyApi = {
-  listInbounds: () => apiFetch<InboundRecord[]>("/inbounds"),
-  createInbound: (req: UpsertInboundRequest) =>
-    apiFetch<InboundRecord>("/inbounds", { method: "POST", body: JSON.stringify(req) }),
-  updateInbound: (id: string, req: UpsertInboundRequest) =>
-    apiFetch<void>(`/inbounds/${id}`, { method: "PUT", body: JSON.stringify(req) }),
-  deleteInbound: (id: string) => apiFetch<void>(`/inbounds/${id}`, { method: "DELETE" }),
-  previewInbound: (req: UpsertInboundRequest) =>
-    apiFetch<InboundPreviewResponse>("/inbounds/preview", {
-      method: "POST",
-      body: JSON.stringify(req),
-    }),
-
-  listInboundGroups: () => apiFetch<InboundGroupRecord[]>("/inbound-groups"),
-  createInboundGroup: (req: UpsertInboundGroupRequest) =>
-    apiFetch<InboundGroupRecord>("/inbound-groups", { method: "POST", body: JSON.stringify(req) }),
-  updateInboundGroup: (id: string, req: UpsertInboundGroupRequest) =>
-    apiFetch<InboundGroupRecord>(`/inbound-groups/${id}`, { method: "PUT", body: JSON.stringify(req) }),
-  deleteInboundGroup: (id: string) => apiFetch<void>(`/inbound-groups/${id}`, { method: "DELETE" }),
-  setInboundGroupUsers: (id: string, user_ids: string[]) =>
-    apiFetch<InboundGroupRecord>(`/inbound-groups/${id}/users`, {
-      method: "PUT",
-      body: JSON.stringify({ user_ids }),
-    }),
-
-  listOutbounds: () => apiFetch<OutboundRecord[]>("/outbounds"),
-  createOutbound: (req: UpsertOutboundRequest) =>
-    apiFetch<OutboundRecord>("/outbounds", { method: "POST", body: JSON.stringify(req) }),
-  deleteOutbound: (id: string) => apiFetch<void>(`/outbounds/${id}`, { method: "DELETE" }),
-
-  listCertificates: () => apiFetch<CertificateView[]>("/certificates"),
-  createCertificate: (req: {
-    domain: string;
-    provider: string;
-    cert_pem?: string | null;
-    key_pem?: string | null;
-    auto_renew: boolean;
-  }) => apiFetch<CertificateView>("/certificates", { method: "POST", body: JSON.stringify(req) }),
-  deleteCertificate: (id: string) => apiFetch<void>(`/certificates/${id}`, { method: "DELETE" }),
-
-  listRuleSets: () => apiFetch<RuleSetRecord[]>("/rule-sets"),
-  createRuleSet: (req: {
-    tag: string;
-    source_type: string;
-    source_url?: string | null;
-    format: string;
-    raw_rules?: string | null;
-  }) => apiFetch<RuleSetRecord>("/rule-sets", { method: "POST", body: JSON.stringify(req) }),
-  deleteRuleSet: (id: string) => apiFetch<void>(`/rule-sets/${id}`, { method: "DELETE" }),
-
-  listRoutingRules: () => apiFetch<RoutingRuleRecord[]>("/routing-rules"),
   getSmartIranRouting: () =>
     apiFetch<{
       enabled: boolean;
@@ -692,13 +730,62 @@ export const proxyApi = {
       repo_url: string;
       rule_sets: { tag: string; installed: boolean; rule_count: number; updated_at: string | null }[];
     }>("/routing/smart-iran", { method: "POST", body: JSON.stringify(req) }),
-  createRoutingRule: (req: {
-    priority: number;
-    name: string;
-    match_json: string;
-    outbound_tag: string;
-    is_enabled: boolean;
-  }) => apiFetch<RoutingRuleRecord>("/routing-rules", { method: "POST", body: JSON.stringify(req) }),
+  listInbounds: () => apiFetch<InboundRecord[]>("/inbounds"),
+  createInbound: (req: UpsertInboundRequest) =>
+    apiFetch<InboundRecord>("/inbounds", { method: "POST", body: JSON.stringify(req) }),
+  updateInbound: (id: string, req: UpsertInboundRequest) =>
+    apiFetch<void>(`/inbounds/${id}`, { method: "PUT", body: JSON.stringify(req) }),
+  deleteInbound: (id: string) => apiFetch<void>(`/inbounds/${id}`, { method: "DELETE" }),
+  previewInbound: (req: UpsertInboundRequest) =>
+    apiFetch<InboundPreviewResponse>("/inbounds/preview", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+
+  listInboundGroups: () => apiFetch<InboundGroupRecord[]>("/inbound-groups"),
+  createInboundGroup: (req: UpsertInboundGroupRequest) =>
+    apiFetch<InboundGroupRecord>("/inbound-groups", { method: "POST", body: JSON.stringify(req) }),
+  updateInboundGroup: (id: string, req: UpsertInboundGroupRequest) =>
+    apiFetch<InboundGroupRecord>(`/inbound-groups/${id}`, { method: "PUT", body: JSON.stringify(req) }),
+  deleteInboundGroup: (id: string) => apiFetch<void>(`/inbound-groups/${id}`, { method: "DELETE" }),
+  setInboundGroupUsers: (id: string, user_ids: string[]) =>
+    apiFetch<InboundGroupRecord>(`/inbound-groups/${id}/users`, {
+      method: "PUT",
+      body: JSON.stringify({ user_ids }),
+    }),
+
+  listOutbounds: () => apiFetch<OutboundRecord[]>("/outbounds"),
+  createOutbound: (req: UpsertOutboundRequest) =>
+    apiFetch<OutboundRecord>("/outbounds", { method: "POST", body: JSON.stringify(req) }),
+  updateOutbound: (id: string, req: UpsertOutboundRequest) =>
+    apiFetch<OutboundRecord>(`/outbounds/${id}`, { method: "PUT", body: JSON.stringify(req) }),
+  deleteOutbound: (id: string) => apiFetch<void>(`/outbounds/${id}`, { method: "DELETE" }),
+
+  listCertificates: () => apiFetch<CertificateView[]>("/certificates"),
+  createCertificate: (req: {
+    domain: string;
+    provider: string;
+    cert_pem?: string | null;
+    key_pem?: string | null;
+    auto_renew: boolean;
+  }) => apiFetch<CertificateView>("/certificates", { method: "POST", body: JSON.stringify(req) }),
+  deleteCertificate: (id: string) => apiFetch<void>(`/certificates/${id}`, { method: "DELETE" }),
+
+  listRuleSets: () => apiFetch<RuleSetRecord[]>("/rule-sets"),
+  createRuleSet: (req: {
+    tag: string;
+    source_type: string;
+    source_url?: string | null;
+    format: string;
+    raw_rules?: string | null;
+  }) => apiFetch<RuleSetRecord>("/rule-sets", { method: "POST", body: JSON.stringify(req) }),
+  deleteRuleSet: (id: string) => apiFetch<void>(`/rule-sets/${id}`, { method: "DELETE" }),
+
+  listRoutingRules: () => apiFetch<RoutingRuleRecord[]>("/routing-rules"),
+  createRoutingRule: (req: UpsertRoutingRuleRequest) =>
+    apiFetch<RoutingRuleRecord>("/routing-rules", { method: "POST", body: JSON.stringify(req) }),
+  updateRoutingRule: (id: string, req: UpsertRoutingRuleRequest) =>
+    apiFetch<RoutingRuleRecord>(`/routing-rules/${id}`, { method: "PUT", body: JSON.stringify(req) }),
   deleteRoutingRule: (id: string) => apiFetch<void>(`/routing-rules/${id}`, { method: "DELETE" }),
 
   getDns: () => apiFetch<SplitDnsConfig>("/dns"),
@@ -720,6 +807,12 @@ export const proxyApi = {
     }),
 
   listSubscriptions: () => apiFetch<SubscriptionProfile[]>("/subscriptions"),
+  getSubSettings: () => apiFetch<SubSettings>("/subscriptions/settings"),
+  saveSubSettings: (req: SubSettings) =>
+    apiFetch<SubSettings>("/subscriptions/settings", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
   createSubscription: (req: {
     username: string;
     email?: string | null;
@@ -734,19 +827,20 @@ export const proxyApi = {
       credentials: "omit",
     });
     if (!resp.ok) {
-      let message = `HTTP ${resp.status}`;
-      try {
-        const err = (await resp.json()) as { message?: string };
-        if (err.message) message = err.message;
-      } catch {
-        const txt = await resp.text();
-        if (txt) message = txt;
-      }
-      throw new Error(message);
+      throw new Error(await responseError(resp));
     }
     return (await resp.json()) as PublicSubPortalData;
   },
 };
+
+export interface SubSettings {
+  profile_title: string;
+  support_url: string;
+  profile_web_page_url: string;
+  announce: string;
+  update_interval_hours: number;
+  shuffle_configs: boolean;
+}
 
 export interface UserRecord {
   id: string;
@@ -760,6 +854,7 @@ export interface UserRecord {
   ip_limit: number;
   sub_token: string;
   group_ids?: string[];
+  note?: string;
   reset_strategy: string;
   owner_admin_id: string | null;
   online?: boolean;
@@ -803,6 +898,7 @@ export interface NodeRecord {
   memory_used_bytes?: number;
   traffic_up_bytes?: number;
   traffic_down_bytes?: number;
+  allowed_ips?: string[];
   last_seen_at: string | null;
   created_at: string;
 }
@@ -877,17 +973,27 @@ export interface ResellerQuotaView {
 }
 
 export const opsApi = {
+  qualityControlReport: (window: QualityControlWindow = "7d") =>
+    apiFetch<QualityControlReport>(`/traffic/quality-control?window=${encodeURIComponent(window)}`),
   listUsers: () => apiFetch<UserRecord[]>("/users"),
   createUser: (req: {
+    rate_pct?: number;
+    raw_limit?: number;
+    node_ids?: string[];
     username: string;
     email?: string | null;
-    traffic_limit_gb: number;
+    traffic_limit_gb?: number;
+    traffic_limit_bytes?: number;
+    operation_id?: string;
+    expire_at?: string | null;
+    lifetime_seconds?: number | null;
     expire_days?: number | null;
     on_hold_days?: number | null;
     ip_limit: number;
     reset_strategy: string;
     inbound_ids?: string[];
     group_ids?: string[];
+    note?: string | null;
   }) => apiFetch<UserRecord>("/users", { method: "POST", body: JSON.stringify(req) }),
   updateUser: (
     id: string,
@@ -895,24 +1001,35 @@ export const opsApi = {
       email?: string | null;
       status?: string | null;
       traffic_limit_gb?: number | null;
+      traffic_limit_bytes?: number;
+      expire_at?: string | null;
+      clear_expiry?: boolean;
       expire_days?: number | null;
       ip_limit?: number | null;
       reset_strategy?: string | null;
       inbound_ids?: string[] | null;
       group_ids?: string[] | null;
       rotate_token?: boolean;
+      note?: string | null;
     },
   ) => apiFetch<UserRecord>(`/users/${id}`, { method: "PUT", body: JSON.stringify(req) }),
-  userBindings: (id: string) => apiFetch<string[]>(`/users/${id}/bindings`),
-  bulkUserAction: (ids: string[], action: string) =>
-    apiFetch<void>("/users/bulk", { method: "POST", body: JSON.stringify({ ids, action }) }),
+  userBindings: (id: string) => apiFetch<string[]>(`/users/${id}/bindings?direct=true`),
+  userTraffic: (id: string, range: "24h" | "7d" | "30d" = "24h") =>
+    apiFetch<TrafficRollupPoint[]>(`/users/${id}/traffic?range=${range}`),
+  bulkUserAction: (
+    ids: string[],
+    action: string,
+    extras?: { delta_gb?: number; delta_days?: number; group_ids?: string[] },
+  ) =>
+    apiFetch<void>("/users/bulk", {
+      method: "POST",
+      body: JSON.stringify({ ids, action, ...extras }),
+    }),
   trafficRollups: (entityType = "user", resolution = "hourly", limit = 24) =>
     apiFetch<TrafficRollupPoint[]>(
       `/traffic/rollups?entity_type=${encodeURIComponent(entityType)}&resolution=${encodeURIComponent(resolution)}&limit=${limit}`,
     ),
   trafficSummary: () => apiFetch<TrafficSummaryResponse>("/traffic/summary"),
-  qualityControlReport: (window: QualityControlWindow = "7d") =>
-    apiFetch<QualityControlReport>(`/traffic/quality-control?window=${encodeURIComponent(window)}`),
   applyFirewall: () =>
     apiFetch<FirewallApplyResponse>("/firewall/apply", { method: "POST" }),
 
@@ -960,73 +1077,22 @@ export const opsApi = {
     country_code?: string | null;
     lat?: number | null;
     lon?: number | null;
+    allowed_ips?: string[];
   }) => apiFetch<NodeRecord>("/nodes", { method: "POST", body: JSON.stringify(req) }),
+  rotateNodeAgentKey: (id: string) =>
+    apiFetch<CreateApiKeyResponse>(`/nodes/${id}/agent-key/rotate`, { method: "POST" }),
   deleteNode: (id: string) => apiFetch<void>(`/nodes/${id}`, { method: "DELETE" }),
-  autoInstallNode: (req: {
-    name: string;
-    host: string;
-    ssh_port: number;
-    ssh_username: string;
-    ssh_password: string;
-    api_port: number;
-    tags: string[];
-    country_code?: string | null;
-    lat?: number | null;
-    lon?: number | null;
-    controller_url: string;
-  }) =>
-    apiFetch<{ success: boolean; node: NodeRecord; message: string; log: string }>(
-      "/nodes/auto-install",
-      { method: "POST", body: JSON.stringify(req) },
-    ),
-  updateNode: (
-    id: string,
-    req: {
-      name: string;
-      address: string;
-      api_port: number;
-      tags: string[];
-      country_code?: string | null;
-      lat?: number | null;
-      lon?: number | null;
-    },
-  ) => apiFetch<NodeRecord>(`/nodes/${id}`, { method: "PUT", body: JSON.stringify(req) }),
-  listTunnels: () =>
-    apiFetch<
-      {
-        id: string;
-        name: string;
-        source_node_id: string;
-        source_node_name: string;
-        target_node_id: string;
-        target_node_name: string;
-        method: string;
-        listen_port: number;
-        target_port: number;
-        transport: string;
-        status: string;
-        latency_ms: number | null;
-        last_error: string | null;
-        diagnostic_hint: string | null;
-        config_preview: string;
-        last_tested_at: string | null;
-        created_at: string;
-        updated_at: string;
-      }[]
-    >("/tunnels"),
-  createTunnel: (req: {
-    name?: string;
-    source_node_id: string;
-    target_node_id: string;
-    method: string;
-    listen_port: number;
-    target_port: number;
-    transport: string;
-  }) => apiFetch<any>("/tunnels", { method: "POST", body: JSON.stringify(req) }),
-  retryTunnel: (id: string) => apiFetch<any>(`/tunnels/${id}/retry`, { method: "POST" }),
-  deleteTunnel: (id: string) => apiFetch<void>(`/tunnels/${id}`, { method: "DELETE" }),
+  probeNode: (id: string) => apiFetch<NodeProbeResult>(`/nodes/${id}/probe`, { method: "POST" }),
+  probeAllNodes: () => apiFetch<NodeProbeResult[]>("/nodes/probe", { method: "POST" }),
 
-  traceRoute: (req: { domain?: string | null; ip?: string | null; protocol?: string | null }) =>
+  traceRoute: (req: {
+    domain?: string | null;
+    ip?: string | null;
+    protocol?: string | null;
+    node_id?: string | null;
+    inbound?: string | null;
+    port?: number | null;
+  }) =>
     apiFetch<RouteTraceResponse>("/diagnostics/route-trace", {
       method: "POST",
       body: JSON.stringify(req),
@@ -1073,6 +1139,7 @@ export interface PanelMigrateResponse {
 }
 
 export interface SystemVersionResponse {
+  panel_uptime_secs?: number;
   didvan_version: string;
   zurvan_version: string;
   rust_edition: string;
@@ -1162,6 +1229,13 @@ export interface RestoreBackupResponse {
 }
 
 export const systemApi = {
+  legacySubscriptions: () => apiFetch<{
+    enabled: boolean;
+    remaining: number;
+    downloads: number;
+    users_30d: number;
+    last_used_at: number | null;
+  }>("/system/legacy-subscriptions"),
   getPanelSettings: () => apiFetch<PanelSettingsView>("/system/settings"),
   updatePanelSettings: (req: UpdatePanelSettingsRequest) =>
     apiFetch<PanelSettingsView>("/system/settings", {
@@ -1205,62 +1279,4 @@ export const systemApi = {
       body: JSON.stringify({ source_panel, payload_json }),
     }),
   version: () => apiFetch<SystemVersionResponse>("/system/version"),
-  githubStars: () => apiFetch<{ repo: string; url: string; stars: number }>("/system/github-stars"),
-  getIpLimitPolicy: () =>
-    apiFetch<{
-      enabled: boolean;
-      default_ip_limit: number;
-      min_active_traffic_mb: number;
-      detection_window_secs: number;
-      action: "temp_ban" | "sub_notice" | "both";
-      ban_minutes: number;
-      cooldown_minutes: number;
-      sub_notice_text: string;
-    }>("/system/ip-limit-policy"),
-  updateIpLimitPolicy: (req: {
-    enabled: boolean;
-    default_ip_limit: number;
-    min_active_traffic_mb: number;
-    detection_window_secs: number;
-    action: "temp_ban" | "sub_notice" | "both";
-    ban_minutes: number;
-    cooldown_minutes: number;
-    sub_notice_text: string;
-  }) =>
-    apiFetch<{
-      enabled: boolean;
-      default_ip_limit: number;
-      min_active_traffic_mb: number;
-      detection_window_secs: number;
-      action: "temp_ban" | "sub_notice" | "both";
-      ban_minutes: number;
-      cooldown_minutes: number;
-      sub_notice_text: string;
-    }>("/system/ip-limit-policy", { method: "PUT", body: JSON.stringify(req) }),
-  zurvanReleases: (refresh = false) =>
-    apiFetch<{
-      panel_version: string;
-      panel_uptime_secs?: number;
-      core_version: string;
-      repo_url?: string;
-      latest_tag?: string | null;
-      update_available?: boolean;
-      fetched_at?: string;
-      target_arch: string;
-      binary_path: string;
-      has_local_backup: boolean;
-      releases: {
-        tag: string;
-        name: string;
-        published_at: string;
-        prerelease: boolean;
-        asset_name: string;
-        download_url: string;
-      }[];
-    }>(refresh ? "/system/zurvan-releases?refresh=true" : "/system/zurvan-releases"),
-  zurvanSwitch: (tag: string, download_url?: string) =>
-    apiFetch<{ success: boolean; previous_version: string; new_version: string; message: string }>(
-      "/system/zurvan-switch",
-      { method: "POST", body: JSON.stringify({ tag, download_url }) },
-    ),
 };

@@ -1,15 +1,16 @@
 import { useI18n } from "@/lib/i18n";
-import Editor from "@monaco-editor/react";
 import { useQuery } from "@tanstack/react-query";
 import { FileCode2, History, Import, RefreshCw, RotateCcw } from "lucide-react";
 import { motion } from "motion/react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { toast } from "sonner";
 import { Badge, Button, Card, InlineAlert } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
 import { proxyApi } from "@/lib/api";
 import { STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
+
+const MonacoCodeEditor = lazy(() => import("@/components/monaco-code-editor"));
 
 export function ConfigIdePage() {
   const { t } = useI18n();
@@ -123,20 +124,22 @@ export function ConfigIdePage() {
                 </Badge>
               </div>
               <div className="flex-1 min-h-0">
-                <Editor
-                  height="100%"
-                  defaultLanguage="ini"
-                  theme="vs-dark"
-                  value={editorText}
-                  onChange={(val) => setEditorText(val ?? "")}
-                  options={{
-                    minimap: { enabled: false },
-                    fontSize: 13,
-                    fontFamily: "JetBrains Mono, monospace",
-                    scrollBeyondLastLine: false,
-                    automaticLayout: true,
-                  }}
-                />
+                <Suspense fallback={<div className="h-full w-full animate-pulse bg-[#161616]" />}>
+                  <MonacoCodeEditor
+                    height="100%"
+                    defaultLanguage="ini"
+                    theme="vs-dark"
+                    value={editorText}
+                    onChange={(val) => setEditorText(val ?? "")}
+                    options={{
+                      minimap: { enabled: false },
+                      fontSize: 13,
+                      fontFamily: "Geist Mono, monospace",
+                      scrollBeyondLastLine: false,
+                      automaticLayout: true,
+                    }}
+                  />
+                </Suspense>
               </div>
             </Card>
           </Panel>

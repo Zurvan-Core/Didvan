@@ -1,3 +1,4 @@
+import { MigrationPreview } from "@/components/MigrationPreview";
 import { useI18n } from "@/lib/i18n";
 import { useQuery } from "@tanstack/react-query";
 import { Archive, Clock, Cpu, Download, ExternalLink, RotateCcw, Save, Upload } from "lucide-react";
@@ -12,6 +13,39 @@ import { EASE_OUT, SPRING_RAIL, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/mo
 import { formatBytes, formatLabel } from "@/lib/utils";
 
 type SysTab = "backup" | "version";
+
+function LegacySubscriptions() {
+  const { t, locale } = useI18n();
+  const { data, isError } = useQuery({
+    queryKey: ["legacy-subscriptions"],
+    queryFn: systemApi.legacySubscriptions,
+    refetchInterval: 60_000,
+    retry: false,
+  });
+  if (isError) return <InlineAlert message={t("Could not check previous subscription links.")} />;
+  if (!data || (!data.enabled && !data.remaining && !data.downloads)) return null;
+  return (
+    <Card className="space-y-3 p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">{t("Previous subscription links")}</h3>
+        <Badge tone={data.enabled ? "blue" : "grey"}>{t(data.enabled ? "Enabled" : "Disabled")}</Badge>
+      </div>
+      <dl className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
+        {[
+          [t("Accounts still mapped"), data.remaining.toLocaleString(locale)],
+          [t("Accounts using old links in 30 days"), data.users_30d.toLocaleString(locale)],
+          [t("Successful downloads"), data.downloads.toLocaleString(locale)],
+          [t("Last successful download"), data.last_used_at ? new Date(data.last_used_at * 1000).toLocaleString(locale) : "—"],
+        ].map(([label, value]) => (
+          <div key={label} className="space-y-1">
+            <dt className="text-xs text-[#FDFDFD]/60">{label}</dt>
+            <dd className="tabular-nums">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </Card>
+  );
+}
 
 export function SystemPage() {
   const { t } = useI18n();
@@ -143,7 +177,7 @@ export function SystemPage() {
     try {
       const res = await systemApi.migratePanel(sourcePanel, migratePayload);
       toast.success(
-        t("Migrated {users} user(s) and {inbounds} inbound(s) from {source}", {
+        t("Import from {source} complete. {users} user(s) and {inbounds} inbound(s) saved as disabled.", {
           users: res.imported_users,
           inbounds: res.imported_inbounds,
           source: sourcePanel,
@@ -223,6 +257,8 @@ export function SystemPage() {
             transition={{ duration: 0.18, ease: EASE_OUT }}
             className="space-y-4"
           >
+            <LegacySubscriptions />
+            <MigrationPreview />
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               <Card className="lg:col-span-6 p-5 space-y-4">
                 <div className="flex items-center justify-between">
@@ -413,6 +449,9 @@ export function SystemPage() {
                     ]}
                   />
                 </div>
+                <p className="text-xs leading-5 text-[#FDFDFD]/75">
+                  {t("Users and inbounds are imported disabled. Review quotas and permissions before activation. PasarGuard exports are unsupported here.")}
+                </p>
                 <form onSubmit={handleMigrate} className="space-y-3">
                   <textarea
                     required
@@ -443,7 +482,7 @@ export function SystemPage() {
                 <span className="text-[#FDFDFD]">v{version?.didvan_version ?? "0.1.0"}</span>
               </div>
               <div className="flex justify-between py-1.5 border-b border-[#6E6E6E]/20">
-                <span className="text-[#6E6E6E]">{t("Zurvan Core")}</span>
+                <span className="text-[#6E6E6E]">{t("Zurvan")}</span>
                 <span className="text-[#007BB5]">{version?.zurvan_version ?? "checking..."}</span>
               </div>
               <div className="flex justify-between py-1.5 border-b border-[#6E6E6E]/20">

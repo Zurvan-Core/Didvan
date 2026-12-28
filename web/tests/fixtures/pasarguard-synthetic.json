@@ -1,0 +1,210 @@
+{
+  "source_panel": "PasarGuard",
+  "engine": "SQLite",
+  "schema_version": "5.6.0",
+  "admins": [
+    {
+      "id": 7,
+      "username": "owner1"
+    },
+    {
+      "id": 8,
+      "username": "owner2"
+    }
+  ],
+  "nodes": [
+    {
+      "id": 1,
+      "name": "node1",
+      "address": "node1.invalid",
+      "port": 443,
+      "api_port": 62051
+    },
+    {
+      "id": 2,
+      "name": "node2",
+      "address": "node2.invalid",
+      "port": 443,
+      "api_port": 62051
+    }
+  ],
+  "users": [
+    {
+      "id": 1,
+      "username": "offline",
+      "admin_id": 7,
+      "data_limit": 1000,
+      "used_traffic": 700,
+      "status": "disabled",
+      "expire": null,
+      "data_limit_reset_strategy": "no_reset",
+      "proxy_settings": {
+        "vless": {},
+        "trojan": {}
+      },
+      "sub_revoked_at": null
+    },
+    {
+      "id": 2,
+      "username": "unlimited",
+      "admin_id": 8,
+      "data_limit": null,
+      "used_traffic": 700,
+      "status": "active",
+      "expire": null,
+      "data_limit_reset_strategy": "no_reset",
+      "proxy_settings": {
+        "vless": {},
+        "trojan": {}
+      },
+      "sub_revoked_at": null
+    },
+    {
+      "id": 3,
+      "username": "exhausted",
+      "admin_id": 7,
+      "data_limit": 1000,
+      "used_traffic": 1000,
+      "status": "limited",
+      "expire": null,
+      "data_limit_reset_strategy": "no_reset",
+      "proxy_settings": {
+        "vless": {},
+        "trojan": {}
+      },
+      "sub_revoked_at": null
+    },
+    {
+      "id": 4,
+      "username": "expired",
+      "admin_id": 7,
+      "data_limit": 1000,
+      "used_traffic": 700,
+      "status": "expired",
+      "expire": "2026-01-01T00:00:00Z",
+      "data_limit_reset_strategy": "no_reset",
+      "proxy_settings": {
+        "vless": {},
+        "trojan": {}
+      },
+      "sub_revoked_at": null
+    },
+    {
+      "id": 5,
+      "username": "waiting",
+      "admin_id": 7,
+      "data_limit": 1000,
+      "used_traffic": 700,
+      "status": "on_hold",
+      "expire": null,
+      "data_limit_reset_strategy": "no_reset",
+      "proxy_settings": {
+        "vless": {},
+        "trojan": {}
+      },
+      "sub_revoked_at": null,
+      "on_hold_expire_duration": 3600
+    },
+    {
+      "id": 6,
+      "username": "revoked",
+      "admin_id": 7,
+      "data_limit": 1000,
+      "used_traffic": 700,
+      "status": "active",
+      "expire": null,
+      "data_limit_reset_strategy": "no_reset",
+      "proxy_settings": {
+        "vless": {},
+        "trojan": {}
+      },
+      "sub_revoked_at": "2026-01-02T00:00:00Z"
+    },
+    {
+      "id": 1,
+      "username": "offline",
+      "admin_id": 7,
+      "data_limit": 1000,
+      "used_traffic": 700,
+      "status": "disabled",
+      "expire": null,
+      "data_limit_reset_strategy": "no_reset",
+      "proxy_settings": {
+        "vless": {},
+        "trojan": {}
+      },
+      "sub_revoked_at": null
+    },
+    {
+      "id": 7,
+      "username": "collision",
+      "admin_id": 7,
+      "data_limit": 1000,
+      "used_traffic": 700,
+      "status": "active",
+      "expire": null,
+      "data_limit_reset_strategy": "no_reset",
+      "proxy_settings": {
+        "vless": {},
+        "trojan": {}
+      },
+      "sub_revoked_at": null
+    },
+    {
+      "id": 8,
+      "username": "collision",
+      "admin_id": 7,
+      "data_limit": 1000,
+      "used_traffic": 700,
+      "status": "disabled",
+      "expire": null,
+      "data_limit_reset_strategy": "no_reset",
+      "proxy_settings": {
+        "vless": {},
+        "trojan": {}
+      },
+      "sub_revoked_at": null
+    }
+  ],
+  "groups": [
+    {
+      "id": 10,
+      "name": "shared",
+      "is_disabled": false
+    },
+    {
+      "id": 11,
+      "name": "unavailable",
+      "is_disabled": true
+    }
+  ],
+  "users_groups_association": [
+    {
+      "user_id": 1,
+      "groups_id": 10
+    },
+    {
+      "user_id": 2,
+      "groups_id": 10
+    },
+    {
+      "user_id": 2,
+      "groups_id": 11
+    }
+  ],
+  "next_plans": [
+    {
+      "id": 1,
+      "user_id": 3,
+      "data_limit": 2000,
+      "expire": 3600
+    }
+  ],
+  "user_hwids": [
+    {
+      "id": 1,
+      "user_id": 2,
+      "hwid": "synthetic-device"
+    }
+  ]
+}

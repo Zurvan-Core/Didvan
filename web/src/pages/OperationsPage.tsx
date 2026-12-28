@@ -1,3 +1,4 @@
+import { ConfirmAction } from "@/components/confirm-action";
 import { useI18n } from "@/lib/i18n";
 import { useQuery } from "@tanstack/react-query";
 import { Bell, Flame, Layers, Send, ShieldBan, Trash2, Users, Waypoints } from "lucide-react";
@@ -6,14 +7,42 @@ import { useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { Badge, Button, Card, InlineAlert, Input } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { api, opsApi, type RouteTraceResponse } from "@/lib/api";
 import { EASE_OUT, SPRING_RAIL, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
 import { formatLabel } from "@/lib/utils";
 
+const ALERT_EVENTS = [
+  { key: "node_offline", labelEn: "Node Offline", labelFa: "آفلاین شدن نود" },
+  { key: "node_quota", labelEn: "Node Quota ≥ 90%", labelFa: "سهمیه نود ≥ ۹۰٪" },
+  { key: "user_expired", labelEn: "User Expired", labelFa: "انقضای کاربر" },
+  { key: "user_limited", labelEn: "User Quota Exhausted", labelFa: "اتمام حجم کاربر" },
+  { key: "admin_login_failed", labelEn: "Failed Admin Logins", labelFa: "ورود ناموفق ادمین" },
+] as const;
+
+function parseEventList(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === "string");
+    }
+  } catch {
+    return ["*"];
+  }
+  return ["*"];
+}
+
+function eventBadgeLabel(slug: string, fa: boolean): string {
+  if (slug === "*") return fa ? "همه رویدادها" : "All Events";
+  const match = ALERT_EVENTS.find((ev) => ev.key === slug);
+  if (match) return fa ? match.labelFa : match.labelEn;
+  return formatLabel(slug);
+}
+
 type OpsTab = "presets" | "resellers" | "notifications" | "firewall";
 
 export function OperationsPage() {
-  const { t } = useI18n();
+  const { t,locale } = useI18n();
   const [tab, setTab] = useState<OpsTab>("presets");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -54,6 +83,9 @@ export function OperationsPage() {
   const [chType, setChType] = useState("discord");
   const [chTarget, setChTarget] = useState("");
   const [chSecondary, setChSecondary] = useState("");
+  const [chAllEvents, setChAllEvents] = useState(true);
+  const [chEvents, setChEvents] = useState<string[]>(ALERT_EVENTS.map((ev) => ev.key));
+  const fa = locale === "fa";
 
   const [banIp, setBanIp] = useState("");
   const [banReason, setBanReason] = useState("Active TLS probe / brute force");
@@ -92,12 +124,21 @@ export function OperationsPage() {
     } else {
       cfg = { url: chTarget.trim() };
     }
+    const selectedEvents = chAllEvents ? ["*"] : chEvents;
+    if (selectedEvents.length === 0) {
+      setErrorMsg(
+        fa
+          ? "حداقل یک رویداد اعلان را انتخاب کنید"
+          : "Select at least one alert event",
+      );
+      return;
+    }
     try {
       await opsApi.createNotification({
         name: chName,
         channel_type: chType,
         config_json: JSON.stringify(cfg),
-        events_json: '["*"]',
+        events_json: JSON.stringify(selectedEvents),
       });
       setChTarget("");
       setChSecondary("");
@@ -389,20 +430,79 @@ export function OperationsPage() {
                     className="font-mono text-xs"
                   />
                 )}
+                <div className="rounded-lg border border-[#6E6E6E]/25 bg-[#161616] p-3 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-[#FDFDFD]">
+                      {fa ? "همه رویدادها" : "All Events"}
+                    </span>
+                    <Switch
+                      size="sm"
+                      checked={chAllEvents}
+                      onCheckedChange={setChAllEvents}
+                    />
+                  </div>
+                  <AnimatePresence initial={false}>
+                    {!chAllEvents && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: "auto" }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ duration: 0.16, ease: EASE_OUT }}
+                        className="overflow-hidden space-y-2 border-t border-[#6E6E6E]/20 pt-2"
+                      >
+                        {ALERT_EVENTS.map((ev) => {
+                          const enabled = chEvents.includes(ev.key);
+                          return (
+                            <div
+                              key={ev.key}
+                              className="flex items-center justify-between gap-2"
+                            >
+                              <span className="text-[#FDFDFD]/80">
+                                {fa ? ev.labelFa : ev.labelEn}
+                              </span>
+                              <Switch
+                                size="sm"
+                                checked={enabled}
+                                onCheckedChange={(checked) =>
+                                  setChEvents((prev) =>
+                                    checked
+                                      ? Array.from(new Set([...prev, ev.key]))
+                                      : prev.filter((item) => item !== ev.key),
+                                  )
+                                }
+                              />
+                            </div>
+                          );
+                        })}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
                 <Button type="submit" size="sm">{t("Save Channel")}</Button>
               </form>
             </Card>
 
             <Card className="lg:col-span-7 p-5 space-y-2.5">
               <div className="text-sm font-medium">{t("Configured Alert Channels")}</div>
-              {(channels ?? []).map((c) => (
+              {(channels ?? []).map((c) => {
+                const subEvents = parseEventList(c.events_json);
+                return (
                 <div
                   key={c.id}
-                  className="flex items-center justify-between rounded-lg border border-[#6E6E6E]/25 bg-[#161616] px-4 py-3 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#6E6E6E]/25 bg-[#161616] px-4 py-3 text-xs"
                 >
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-[#FDFDFD]">{c.name}</span>
-                    <Badge tone="blue">{formatLabel(c.channel_type)}</Badge>
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-[#FDFDFD]">{c.name}</span>
+                      <Badge tone="blue">{formatLabel(c.channel_type)}</Badge>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {subEvents.map((ev) => (
+                        <Badge key={ev} tone="grey">
+                          {eventBadgeLabel(ev, fa)}
+                        </Badge>
+                      ))}
+                    </div>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <Button
@@ -430,7 +530,8 @@ export function OperationsPage() {
                     </Button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </Card>
           </motion.div>
         )}
@@ -522,6 +623,15 @@ export function OperationsPage() {
                 <pre className="rounded-lg border border-[#6E6E6E]/30 bg-[#161616] p-3 text-xs font-mono text-[#FDFDFD]/90 overflow-x-auto max-h-52">
                   {nftPreview?.script ?? "Loading nftables preview..."}
                 </pre>
+                <ConfirmAction label={locale==="fa"?"اعمال قوانین روی میزبان":"Apply host firewall"} disabled={!nftPreview?.script}
+                  description={locale==="fa"?"این قوانین روی میزبان پنل اعمال می‌شوند و ممکن است دسترسی مدیریت را قطع کنند. پیش‌نمایش را بررسی کنید.":"This changes the panel host firewall and may interrupt administrative access. Review the preview first."}
+                  run={async()=>{
+                    const next=await refetchNft({throwOnError:true});
+                    if(next.data?.script!==nftPreview?.script) throw new Error(locale==="fa"?"قوانین تغییر کردند. دوباره بررسی کنید.":"Rules changed. Review again.");
+                    const result=await opsApi.applyFirewall();
+                    if(!result.applied) throw new Error(result.message);
+                    toast.success(result.message);
+                  }}/>
               </Card>
             </div>
           </motion.div>
