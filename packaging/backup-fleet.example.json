@@ -1,0 +1,21 @@
+{
+  "source": "/var/lib/didvan",
+  "store": "/var/lib/didvan-backup/archives",
+  "restore_root": "/var/lib/didvan-backup/restores",
+  "keep": 7,
+  "interval_minutes": 60,
+  "settle_wait_seconds": 120,
+  "listen": "127.0.0.1:7001",
+  "admin_token_file": "/etc/didvan-backup/admin.token",
+  "ledger_transfer": {
+    "activate_on_restore": false,
+    "ca_file": "/etc/didvan-backup/ca.pem",
+    "cert_file": "/etc/didvan-backup/collector.pem",
+    "key_file": "/etc/didvan-backup/collector.key",
+    "local_ledger": "/var/lib/didvan/local.ledger",
+    "peers": {
+      "29a15c81-bd8a-41f0-81d1-e191d1b34075": "https://10.77.0.12:7444",
+      "99435236-d6b0-41f5-829e-da5d0da8af35": "https://10.77.0.13:7444"
+    }
+  }
+}

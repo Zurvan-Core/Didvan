@@ -1,0 +1,27 @@
+services:
+  edge:
+    image: ghcr.io/zurvan-core/didvan:rustops
+    pull_policy: always
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/edge.sh"]
+    ports:
+      - "127.0.0.1:19090:19090"
+      - "127.0.0.1:18443:18443"
+    environment:
+      DIDVAN_CONTROLLER_URL: "${DIDVAN_CONTROLLER_URL:?required}"
+      DIDVAN_NODE_NAME: "${DIDVAN_NODE_NAME:?required}"
+      DIDVAN_API_KEY: "${DIDVAN_API_KEY:?required}"
+      DIDVAN_ZURVAN_TOKEN: "${DIDVAN_ZURVAN_TOKEN:?required}"
+      DIDVAN_HEARTBEAT_SECS: "5"
+      DIDVAN_EDGE_PORT: "18443"
+      DIDVAN_EDGE_READINESS: "1"
+      ZURVAN_OFFLINE_MAX_SECS: "3600"
+    volumes:
+      - edge_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:19090/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  edge_data:

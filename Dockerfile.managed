@@ -1,0 +1,32 @@
+ARG CORE_IMAGE=zurvan:managed
+FROM ${CORE_IMAGE} AS core
+FROM node:24-bookworm-slim AS frontend
+WORKDIR /app/web
+RUN npm install -g pnpm@10.34.10
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+RUN --mount=type=cache,target=/pnpm/store pnpm install --frozen-lockfile --store-dir=/pnpm/store
+COPY web/ ./
+COPY crates/didvan-db/migrations/ /app/crates/didvan-db/migrations/
+RUN pnpm build
+
+FROM rust:1.99.1-bookworm AS backend
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY worker/ingress.mjs worker/ingress.mjs
+COPY --from=frontend /app/web/dist ./web/dist
+ENV CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git --mount=type=cache,target=/app/target cargo build --release --locked -p didvan-server -p didvan-agent && cp target/release/didvan-server target/release/didvan-agent target/release/didvan-migrate target/release/didvan-backup /
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* && install -d -o 10001 -g 10001 -m 700 /data
+COPY --from=backend /didvan-server /didvan-agent /didvan-migrate /didvan-backup /usr/local/bin/
+COPY --from=core /usr/local/bin/zurvan /usr/local/bin/zurvan
+COPY --from=core /usr/local/bin/zurvan-reality /usr/local/bin/zurvan-reality
+COPY --from=core /usr/share/doc/zurvan/ /usr/share/doc/zurvan/
+COPY --chmod=755 deploy/controller.sh deploy/edge/edge.sh /usr/local/bin/
+WORKDIR /data
+USER 10001:10001
+EXPOSE 8443
+ENTRYPOINT ["/usr/local/bin/controller.sh"]

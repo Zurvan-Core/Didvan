@@ -1,0 +1,38 @@
+services:
+  panel:
+    image: ghcr.io/zurvan-core/didvan:rustops
+    pull_policy: always
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${DIDVAN_HOST_PORT:-8443}:8443"
+    volumes:
+      - "${DIDVAN_WORKER_CERTS_SRC:-didvan_worker_certs}:/run/didvan-worker"
+      - "${DIDVAN_WORKER_CA_KEY_SRC:-didvan_worker_ca}:/run/didvan-worker-ca.key:ro"
+    environment:
+      DIDVAN_LISTEN: "0.0.0.0:8443"
+      DIDVAN_DATABASE_URL: "${DIDVAN_DATABASE_URL:?required}"
+      DIDVAN_MASTER_KEY: "${DIDVAN_MASTER_KEY:?required}"
+      DIDVAN_ZURVAN_API: "${DIDVAN_ZURVAN_API:-http://zurvan:9090}"
+      DIDVAN_ZURVAN_TOKEN: "${DIDVAN_ZURVAN_TOKEN:?required}"
+      DIDVAN_INIT_USERNAME: "${DIDVAN_INIT_USERNAME:?required}"
+      DIDVAN_INIT_PASSWORD: "${DIDVAN_INIT_PASSWORD:?required}"
+      DIDVAN_ZURVAN_CONFIG: /data/zurvan.toml
+      DIDVAN_SECURE_COOKIES: "true"
+      DIDVAN_HA_STANDBY: "${DIDVAN_HA_STANDBY:-1}"
+      DIDVAN_EDGE_LEASE_SECONDS: "${DIDVAN_EDGE_LEASE_SECONDS:-60}"
+      DIDVAN_FAILOVER_PROBE_URL: "${DIDVAN_FAILOVER_PROBE_URL:-https://www.gstatic.com/generate_204}"
+      DIDVAN_PROBES: "${DIDVAN_PROBES:-[]}"
+      DIDVAN_ORDER_FORMATS: "${DIDVAN_ORDER_FORMATS:-raw}"
+      DIDVAN_EXTERNAL_CORE: "1"
+      ZURVAN_WORKER_TOKEN: "${ZURVAN_WORKER_TOKEN:-}"
+      DIDVAN_WORKER_ORIGIN: "${DIDVAN_WORKER_ORIGIN:-}"
+      DIDVAN_WORKER_CERT_DIR: "${DIDVAN_WORKER_CERT_DIR:-}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8443/health"]
+      interval: 15s
+      timeout: 7s
+      retries: 3
+
+volumes:
+  didvan_worker_certs:
+  didvan_worker_ca:

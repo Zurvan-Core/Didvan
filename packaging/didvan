@@ -5,7 +5,7 @@ ENV_FILE="/etc/didvan/didvan.env"
 SERVICE_NAME="didvan.service"
 SERVER_BIN="/usr/local/bin/didvan-server"
 ZURVAN_BIN="/usr/local/bin/zurvan"
-INSTALL_URL="https://raw.githubusercontent.com/ZethRise/Didvan/master/install.sh"
+INSTALL_URL="https://raw.githubusercontent.com/Zurvan-Core/Didvan/master/install.sh"
 
 C_RESET=$'\033[0m'
 C_BOLD=$'\033[1m'

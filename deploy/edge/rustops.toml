@@ -1,0 +1,24 @@
+schema_version = 1
+
+[project]
+name = "didvanedge"
+runtime = "compose"
+
+[network]
+alias = "didvanedge"
+shared_network = false
+
+[compose]
+file = "docker-compose.yml"
+service = "edge"
+
+[env]
+required = ["DIDVAN_CONTROLLER_URL", "DIDVAN_NODE_NAME", "DIDVAN_API_KEY", "DIDVAN_ZURVAN_TOKEN"]
+
+[healthcheck]
+type = "http"
+target = "http://127.0.0.1:19090/health"
+timeout_secs = 30
+
+[deployment]
+rollback_on_failure = true

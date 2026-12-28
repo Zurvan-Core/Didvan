@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DIDVAN_REPO="ZethRise/Didvan"
-ZURVAN_REPO="ZethRise/Zurvan"
+DIDVAN_REPO="Zurvan-Core/Didvan"
+ZURVAN_REPO="Zurvan-Core/Zurvan"
 INSTALL_DIR="/usr/local/bin"
 DATA_DIR="/var/lib/didvan"
 CONFIG_DIR="/etc/didvan"

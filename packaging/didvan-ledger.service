@@ -1,0 +1,23 @@
+[Unit]
+Description=Didvan node ledger transfer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=didvan-ledger
+Group=didvan-ledger
+UMask=0077
+ExecStart=/usr/local/bin/didvan-backup ledger-serve --config /etc/didvan-ledger/node.json
+StateDirectory=didvan-ledger
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/didvan-ledger
+
+[Install]
+WantedBy=multi-user.target

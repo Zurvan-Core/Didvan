@@ -1,0 +1,24 @@
+[Unit]
+Description=Didvan backup and recovery
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/didvan-revocations
+
+[Service]
+Type=simple
+User=didvan-backup
+Group=didvan-backup
+UMask=0077
+EnvironmentFile=/etc/didvan-backup/backup.env
+ExecStart=/usr/local/bin/didvan-backup serve --config /etc/didvan-backup/backup.json
+StateDirectory=didvan-backup
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/didvan-backup /mnt/didvan-revocations
+
+[Install]
+WantedBy=multi-user.target

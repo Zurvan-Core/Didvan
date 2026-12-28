@@ -1,0 +1,9 @@
+{
+  "source": "/var/lib/didvan",
+  "store": "/var/lib/didvan-backup/archives",
+  "restore_root": "/var/lib/didvan-backup/restores",
+  "keep": 7,
+  "interval_minutes": 60,
+  "listen": "127.0.0.1:7001",
+  "admin_token_file": "/etc/didvan-backup/admin.token"
+}

@@ -1,0 +1,12 @@
+{
+  "listen": "10.77.0.12:7444",
+  "ledger_id": "29a15c81-bd8a-41f0-81d1-e191d1b34075",
+  "ledger_file": "/var/lib/didvan-edge/edge.ledger",
+  "allow_activation": false,
+  "incoming": "/var/lib/didvan-ledger/incoming",
+  "ca_file": "/etc/didvan-ledger/ca.pem",
+  "cert_file": "/etc/didvan-ledger/edge1.pem",
+  "key_file": "/etc/didvan-ledger/edge1.key",
+  "reader_cert": "/etc/didvan-ledger/collector.pem",
+  "writer_cert": "/etc/didvan-ledger/recovery.pem"
+}

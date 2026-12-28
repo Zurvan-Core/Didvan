@@ -1,0 +1,35 @@
+schema_version = 1
+
+[project]
+name = "didvan"
+runtime = "compose"
+
+[network]
+port = 8443
+alias = "didvan"
+subdomain = "didvan"
+shared_network = true
+websocket = true
+
+[compose]
+file = "docker-compose.managed.yml"
+service = "panel"
+
+[services.sqlite]
+enabled = true
+path = "/data/didvan.db"
+env = "DIDVAN_DATABASE_URL"
+format = "sqlite"
+
+[env]
+required = ["DIDVAN_DATABASE_URL", "DIDVAN_MASTER_KEY", "DIDVAN_ZURVAN_TOKEN", "DIDVAN_INIT_USERNAME", "DIDVAN_INIT_PASSWORD"]
+
+[healthcheck]
+type = "http"
+path = "/health"
+timeout_secs = 30
+
+[deployment]
+trigger = "github_actions"
+ci_workflow = "RustOps image"
+rollback_on_failure = true
