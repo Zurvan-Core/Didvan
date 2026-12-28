@@ -1,6 +1,20 @@
 # API Reference
 
-All panel API routes are mounted under `/api/v1` (and also under `<DIDVAN_PANEL_PATH>/api/v1` when a stealth path is configured). Interactive OpenAPI specification is served at `GET /api/v1/openapi.json`.
+All Didvan API routes are mounted under `/api/v1` (and also under `<DIDVAN_PANEL_PATH>/api/v1` when a stealth path is configured). Machine-readable OpenAPI 3.1 specification is served at `GET /api/v1/openapi.json`.
+
+## Managed deployment routes
+
+| Method | Path under `/api/v1` | Contract |
+| --- | --- | --- |
+| GET | `/system/version` | Panel uptime and panel, core and node versions |
+| GET | `/traffic/quality-control` | Fleet-wide report for super administrators |
+| GET, POST | `/routing/smart-iran` | Existing smart routing settings |
+| GET, POST | `/tunnels` | Existing smart tunnel records and previews |
+| GET, PUT | `/managed-tunnels` | Agent inventory and managed tunnel configuration |
+| GET | `/managed-tunnels/metrics` | Managed tunnel metrics |
+| POST | `/agent/traffic/snapshot` | Node-scoped usage snapshots |
+
+Use matching agents for snapshot reporting. See the [upgrade boundaries](../RELEASE.md#upgrade-boundaries) before replacing a controller.
 
 ---
 
@@ -25,14 +39,14 @@ All panel API routes are mounted under `/api/v1` (and also under `<DIDVAN_PANEL_
 
 ---
 
-## Zurvan Core Control Plane
+## `Zurvan` Core Control Plane
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/zurvan/status` | Supervisor state, PID, restart count, and live `health` |
-| `POST` | `/api/v1/zurvan/start` | Start local Zurvan Core |
-| `POST` | `/api/v1/zurvan/stop` | Stop local Zurvan Core |
-| `POST` | `/api/v1/zurvan/restart` | Restart local Zurvan Core |
+| `POST` | `/api/v1/zurvan/start` | Start local `Zurvan` process |
+| `POST` | `/api/v1/zurvan/stop` | Stop local `Zurvan` process |
+| `POST` | `/api/v1/zurvan/restart` | Restart local `Zurvan` process |
 | `POST` | `/api/v1/zurvan/reload` | Validate (`zurvan check`), persist, and apply `zurvan.toml` |
 | `GET` | `/api/v1/zurvan/doctor` | Run `zurvan doctor` diagnostics |
 | `POST` | `/api/v1/zurvan/keygen` | Run raw `zurvan keygen` |
@@ -85,7 +99,7 @@ All panel API routes are mounted under `/api/v1` (and also under `<DIDVAN_PANEL_
 | `GET` | `/api/v1/public/sub/{token}` | Public portal JSON data |
 | `GET/POST` | `/api/v1/nodes` | List or register fleet nodes |
 | `POST` | `/api/v1/agent/heartbeat` | Edge node heartbeat ingestion |
-| `GET` | `/api/v1/agent/sync` | Synthesized `zurvan.toml` + SHA-256 hash for `didvan-agent` |
+| `GET` | `/api/v1/agent/sync` | Synthesized `zurvan.toml` + SHA-256 hash for `didvan-agent` (`didvan-agent`) |
 | `GET/POST` | `/api/v1/firewall/bans` | List or add IP/CIDR bans |
 | `GET` | `/api/v1/firewall/nftables-preview` | Preview `nftables` ruleset |
 | `POST` | `/api/v1/firewall/apply` | Apply `nftables` ruleset on host |

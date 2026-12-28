@@ -1,12 +1,12 @@
 # Routing & DNS
 
-Didvan manages Zurvan Core's outbounds, visual routing rules, zero-copy `.zrs` rule-sets, Split-DNS, FakeIP, and live route tracing.
+Didvan manages `Zurvan`'s outbounds, node-scoped Ledger Routing rules, zero-copy `.zrs` rule-sets, Split-DNS, FakeIP, and live route tracing.
 
 ---
 
 ## Outbounds & Live Selectors
 
-Manage outbounds on the **Outbounds** page (`/api/v1/outbounds`):
+Manage outbounds and priority routing rules together in the unified **Routing & Outbounds** Ledger view (`/routing`, backed by `/api/v1/outbounds` and `/api/v1/routing-rules`) with explicit Node and Inbound scope selection:
 - **Core Outbounds:** `direct` (default), `block`, and proxy client outbounds (`vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria2`, `tuic`, `any-tls`, `wire-guard`, `ssh`, `tailscale`, `dns-tunnel`) for multi-hop detour chaining and WARP exit routing.
 - **Outbound Groups:** `selector`, `url-test`, `fallback`, `load-balance`.
 - **Live Selector Switching:** On the **Zurvan** page (or via `GET /api/v1/zurvan/selectors` and `PUT /api/v1/zurvan/selectors/{group}`), switch active targets inside a `Selector` group in real time without restarting Zurvan Core.
