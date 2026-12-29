@@ -4,6 +4,25 @@
 
 [English](README.md)
 
+<p align="center">
+  <a href="https://zurvan-core.github.io/fa/docs/panel/installation"><img src="docs/images/didvan-banner.png" alt="Didvan" width="640"></a>
+</p>
+
+<p align="center">
+  <a href="https://zurvan-core.github.io/docs/panel/installation">Documentation</a> ·
+  <a href="https://zurvan-core.github.io/fa/docs/panel/installation">مستندات فارسی</a> ·
+  <a href="https://zurvan-core.github.io/docs/introduction/quick-start">Build guide</a> ·
+  <a href="https://github.com/Zurvan-Core/thehole-tunnel">TheHole Tunnel</a>
+</p>
+
+## تصاویر دیدوان
+
+[![کاربران، مسیریابی، پورتال فارسی و ورود دیدوان](docs/images/showcase.png)](https://zurvan-core.github.io/fa/)
+
+این تصاویر با داده‌های آزمایشی از شاخهٔ `master` گرفته شده‌اند. برای [مدیریت تونل از دیدوان](https://zurvan-core.github.io/fa/docs/tunnel/didvan)، پنل و عامل‌های سازگار را نصب کنید.
+
+[کاربران](docs/images/screenshot-users.png) · [مسیریابی](docs/images/screenshot-routing.png) · [پورتال فارسی](docs/images/screenshot-portal-fa.png) · [ورود](docs/images/screenshot-login.png) · [ثبت تونل](docs/images/screenshot-tunnels.png)
+
 ## معرفی
 
 **دیدوان (`Didvan`)** یک کنترل‌پلین خودمیزبان و memory-safe به زبان **Rust** (`axum`، `tokio`، `sqlx` با SQLite WAL) همراه با رابط وب داخلی **React 19 + TypeScript + Vite** است. این پنل برای مدیریت کاربران، سهمیه ترافیک، ناوگان چندنودی، روتینگ و اوت‌باندهای یکپارچه، هاست‌ها، سابسکریپشن‌ها و رله اختیاری Cloudflare Worker روی هسته [**Zurvan**](https://github.com/Zurvan-Core/Zurvan) طراحی شده است.
@@ -50,7 +69,7 @@ flowchart LR
 
 ## راه‌اندازی هماهنگ
 
-این امکانات در شاخهٔ توسعه پیشنهاد شده‌اند. برای آزمایش از ساخت هماهنگ دیدوان، عامل و [Zurvan](https://github.com/Zurvan-Core/Zurvan) و یک دیتابیس جدا استفاده کنید. پیش از هر ارتقا، دیتابیس، کلیدها و دفتر مصرف همهٔ نودها را پشتیبان بگیرید. [مراحل ارتقا و بازگشت](RELEASE.md) و [تنظیم مستقل دو سمت Split-IP](docs/split-ip-fa.md) را بخوانید.
+این امکانات به شاخهٔ `master` اضافه شده‌اند و در آرشیو نسخهٔ ۰٫۱٫۱ وجود ندارند. برای آزمایش از ساخت هماهنگ دیدوان، عامل و [Zurvan](https://github.com/Zurvan-Core/Zurvan) و یک دیتابیس جدا استفاده کنید. پیش از هر ارتقا، دیتابیس، کلیدها و دفتر مصرف همهٔ نودها را پشتیبان بگیرید. [مراحل ارتقا و بازگشت](RELEASE.md) و [تنظیم مستقل دو سمت Split-IP](docs/split-ip-fa.md) را بخوانید.
 
 ## ساخت و راستی‌آزمایی
 

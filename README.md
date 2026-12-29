@@ -1,7 +1,14 @@
 # Didvan
 
 <p align="center">
-  <img src="logo.png" width="168" alt="Didvan logo">
+  <a href="https://zurvan-core.github.io/docs/panel/installation"><img src="docs/images/didvan-banner.png" alt="Didvan" width="640"></a>
+</p>
+
+<p align="center">
+  <a href="https://zurvan-core.github.io/docs/panel/installation">Documentation</a> ·
+  <a href="https://zurvan-core.github.io/fa/docs/panel/installation">مستندات فارسی</a> ·
+  <a href="https://zurvan-core.github.io/docs/introduction/quick-start">Build guide</a> ·
+  <a href="https://github.com/Zurvan-Core/thehole-tunnel">TheHole Tunnel</a>
 </p>
 
 <p align="center">
@@ -11,8 +18,8 @@
 <p align="center">
   <a href="https://github.com/Zurvan-Core/Didvan"><img src="https://img.shields.io/badge/version-v0.1.1-007BB5?style=for-the-badge&logo=rust" alt="Version v0.1.1"></a>
   <a href="https://github.com/Zurvan-Core/Zurvan"><img src="https://img.shields.io/badge/core-Zurvan%20Core-F08700?style=for-the-badge" alt="Powered by Zurvan Core"></a>
-  <a href="#architecture"><img src="https://img.shields.io/badge/stack-Rust%20%7C%20TypeScript%207-1D1D1D?style=for-the-badge" alt="Rust and TypeScript 7"></a>
-  <a href="https://github.com/Zurvan-Core/Didvan/stargazers"><img src="https://img.shields.io/github/stars/Zurvan-Core/Didvan?style=for-the-badge&color=007BB5" alt="GitHub Stars"></a>
+  <a href="#what-didvan-does"><img src="https://img.shields.io/badge/stack-Rust%20%7C%20TypeScript%207-1D1D1D?style=for-the-badge" alt="Rust and TypeScript 7"></a>
+  <a href="https://github.com/Zurvan-Core/Didvan"><img src="https://img.shields.io/github/stars/Zurvan-Core/Didvan?style=for-the-badge&color=007BB5" alt="GitHub Stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-6E6E6E?style=for-the-badge" alt="AGPL-3.0 License"></a>
 </p>
 
@@ -22,6 +29,14 @@
 ## Managed fleet preview
 
 Use matching development builds of [Zurvan](https://github.com/Zurvan-Core/Zurvan) and Didvan for durable traffic accounting, per-node access policies, managed tunnels, subscription migration and [independent XHTTP upload and download settings](docs/split-ip.md). The [upgrade notes](RELEASE.md) cover the database and agent transition. See the [Persian guide](README-fa.md), [HTTP API](docs/api-reference.md) and [operational roadmap](docs/roadmap/README.md).
+
+## Screenshots
+
+[![Didvan clients, routing, Persian portal and sign-in](docs/images/showcase.png)](https://zurvan-core.github.io/)
+
+These screenshots show the `master` build with sample accounts. The v0.1.1 archive predates managed fleet integration. For [TheHole Tunnel enrollment](https://zurvan-core.github.io/docs/tunnel/didvan), use a compatible panel and agents.
+
+[Clients](docs/images/screenshot-users.png) · [Routing](docs/images/screenshot-routing.png) · [Persian portal](docs/images/screenshot-portal-fa.png) · [Sign-in](docs/images/screenshot-login.png) · [Tunnel setup](docs/images/screenshot-tunnels.png)
 
 ## What Didvan does
 
