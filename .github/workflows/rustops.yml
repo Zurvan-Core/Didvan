@@ -105,6 +105,26 @@ jobs:
             test -x "$PREFIX/didvan/current/$bin"
             cmp "target/release/$bin" "$PREFIX/didvan/current/$bin"
           done
+      - name: Package and exercise the paired native installer
+        env:
+          CORE: ${{ steps.core.outputs.revision }}
+        run: |
+          set -euo pipefail
+          for bin in zurvan zurvan-reality edge.sh; do
+            docker cp "didvan:/usr/local/bin/$bin" "target/release/$bin"
+          done
+          docker cp didvan:/usr/share/doc/zurvan/REALITY-NOTICES target/release/
+          python3 -B packaging/pair.py build managed "$GITHUB_SHA" "$CORE" --source target/release
+          python3 -B tests/installer_live.py managed "$GITHUB_SHA" "$CORE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: managed-${{ github.sha }}-${{ steps.core.outputs.revision }}
+          path: |
+            managed/didvan-managed-linux-x86_64.tar.gz
+            managed/didvan-install.py
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
       - name: Publish tested image
         run: |
           docker push ghcr.io/zurvan-core/didvan:${{ github.sha }}

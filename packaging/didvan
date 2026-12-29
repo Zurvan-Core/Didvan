@@ -5,7 +5,6 @@ ENV_FILE="/etc/didvan/didvan.env"
 SERVICE_NAME="didvan.service"
 SERVER_BIN="/usr/local/bin/didvan-server"
 ZURVAN_BIN="/usr/local/bin/zurvan"
-INSTALL_URL="https://raw.githubusercontent.com/Zurvan-Core/Didvan/master/install.sh"
 
 C_RESET=$'\033[0m'
 C_BOLD=$'\033[1m'
@@ -127,8 +126,8 @@ cmd_reset_pass() {
 }
 
 cmd_update() {
-  printf "  %s↻%s Fetching latest Didvan & Zurvan releases...\n" "$C_BLUE$C_BOLD" "$C_RESET"
-  bash <(curl -fsSL "$INSTALL_URL")
+  echo "Legacy installation. Stage an offline migration before switching to didvan-stack." >&2
+  return 1
 }
 
 cmd_uninstall() {

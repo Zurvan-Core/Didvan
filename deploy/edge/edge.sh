@@ -3,7 +3,7 @@ set -eu
 umask 077
 : "${DIDVAN_ZURVAN_TOKEN:?}" "${DIDVAN_API_KEY:?}" "${DIDVAN_NODE_NAME:?}" "${DIDVAN_CONTROLLER_URL:?}"
 [[ $DIDVAN_ZURVAN_TOKEN =~ ^[0-9a-fA-F]{64}$ ]] || exit 64
-export ZURVAN_LEDGER="$PWD/edge.ledger" DIDVAN_ZURVAN_CONFIG="$PWD/edge.toml"
+export ZURVAN_LEDGER="${ZURVAN_LEDGER:-$PWD/edge.ledger}" DIDVAN_ZURVAN_CONFIG="$PWD/edge.toml"
 export DIDVAN_ZURVAN_API_URL=http://127.0.0.1:9090
 unset DIDVAN_EXTERNAL_CORE ZURVAN_STACK_API
 if [[ ! -e edge.toml ]]; then

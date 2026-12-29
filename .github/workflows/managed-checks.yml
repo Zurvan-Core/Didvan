@@ -37,5 +37,7 @@ jobs:
       - run: node --test worker/tests/*.test.mjs
       - name: Check installer syntax
         run: |
-          for script in install.sh packaging/*.sh; do bash -n "$script"; done
+          for script in install.sh packaging/*.sh packaging/didvan deploy/edge/edge.sh; do bash -n "$script"; done
+      - name: Test signed installation and recovery
+        run: python3 -B tests/installer_test.py -v
       - run: cargo test --workspace --locked

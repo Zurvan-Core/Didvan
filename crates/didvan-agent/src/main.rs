@@ -85,7 +85,12 @@ fn readiness() -> tokio::sync::watch::Sender<Option<std::time::Instant>> {
             if rx.changed().await.is_err() {
                 return;
             }
-            let listener = tokio::net::TcpListener::bind("0.0.0.0:19090")
+            let address = if std::env::var("DIDVAN_EDGE_LOCAL_ONLY").as_deref() == Ok("1") {
+                "127.0.0.1:19090"
+            } else {
+                "0.0.0.0:19090"
+            };
+            let listener = tokio::net::TcpListener::bind(address)
                 .await
                 .unwrap_or_else(|_| std::process::exit(1));
             while let Ok((mut client, _)) = listener.accept().await {

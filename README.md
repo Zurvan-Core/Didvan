@@ -59,7 +59,7 @@ Web UI (React 19 + TS 7 embedded via rust-embed) / REST & API Key Clients / Prom
   - Authenticate programmatically via `Authorization: Bearer <key>`, `X-API-Key: <key>`, or passwordless API session login (`POST /api/v1/auth/api-key`) without username/password.
   - Built-in 3-column **API Docs** portal (`/api-docs`) with OpenAPI 3.1 schema (`/api/v1/openapi.json`), `cURL` / `TypeScript` / `Rust` examples, and a live **Try It** playground.
 - **General Panel Settings, Automated ACME TLS & Self-Restart**:
-  - Server installs automatically select a random unused port (`10000–60000`) and generate a 32-byte `DIDVAN_MASTER_KEY` in `/etc/didvan/didvan.env`.
+  - Signed panel installs use loopback port 8443 and generate a 32-byte `DIDVAN_MASTER_KEY` in `/etc/didvan-stack/service.env`.
   - Configure bind host, random port, secret base path, IP allowlist, HTTPS (`Self-Signed`, `ACME Let's Encrypt` with `/.well-known/acme-challenge/` responder, or `Custom PEM`), and trigger 1-click graceful restarts from **Panel Settings → General & HTTPS**.
 - **Scheduled AES-256-GCM Backups & 1-Click Restore**:
   - Automated hourly/daily/weekly encrypted snapshots with retention pruning, optional encrypted S3/R2 target credentials, 1-click `.enc.json` restore, and a legacy panel migrator for `3x-ui`, `s-ui`, and `Marzban`.
@@ -69,27 +69,17 @@ Web UI (React 19 + TS 7 embedded via rust-embed) / REST & API Key Clients / Prom
 
 ## Quick start
 
-### One-line install (prebuilt release)
+### Signed installer
 
-Installs the latest prebuilt Linux `amd64` / `arm64` release binaries for both **Didvan** and **[Zurvan Core](https://github.com/Zurvan-Core/Zurvan)** without compiling anything on your server. It automatically picks a random unused port (`10000–60000`), generates a random secret path and 32-byte `DIDVAN_MASTER_KEY`, creates a local SuperAdmin username and password on the server, installs the `didvan` CLI into `/usr/local/bin/didvan`, and starts `didvan.service`:
+For a fresh Linux x86_64 systemd host, use a reviewed release checkout and an independently trusted public key. Run `sudo ./install.sh` for the interactive menu. Choose a signed stable release containing the managed archive. The original v0.1.1 release predates this format.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Zurvan-Core/Didvan/master/install.sh | sudo bash
+read -r -p 'Stable release tag ' TAG
+sudo ./install.sh panel --version "$TAG" --key /root/didvan-release.pem
+sudo didvan-stack doctor
 ```
 
-### `didvan` CLI
-
-After installing, manage the panel directly from your terminal:
-
-| Command | Action |
-| --- | --- |
-| `didvan` | Open interactive control menu with live status |
-| `didvan status` | Show Didvan & Zurvan service state, URL, port, versions, memory, and load |
-| `didvan start` / `stop` / `restart` | Control `didvan.service` via `systemd` |
-| `didvan logs` | Stream live `journalctl` logs |
-| `didvan reset-pass` | Generate and apply a new random SuperAdmin password locally |
-| `didvan update` | Download and install the latest Didvan & Zurvan release binaries |
-| `didvan uninstall` | Stop services and remove binaries (preserves `/var/lib/didvan` data) |
+The panel listens on loopback port 8443. The installer also supports an enrolled edge, standalone core and optional TheHole Tunnel. See [installation and recovery](docs/installer.md), [راهنمای فارسی](docs/installer-fa.md) and [RustOps deployment](RUSTOPS.md). Keep existing installations on their original management path until an offline migration is verified.
 
 ### Compile from source
 
@@ -111,8 +101,8 @@ pnpm --dir web build
 # 3. Build stripped release binaries (didvan-server + didvan-agent)
 cargo build --release -p didvan-server -p didvan-agent
 
-# 4. Install via systemd (auto-selects random port + master key) or run directly
-sudo ./packaging/install.sh
+# 4. Inspect the build locally
+./target/release/didvan-server --version
 ```
 
 ### Docker Compose
@@ -123,20 +113,13 @@ docker compose up -d --build
 
 ### Edge node agent (`didvan-agent`)
 
-Generate a `Provisioning` or `Full Admin` API key in **Panel Settings → API Key Settings**, then run `didvan-agent` on each edge node:
-
-```bash
-./target/release/didvan-agent \
-  --controller-url https://panel.example.com:24819 \
-  --node-name eu-fra-01 \
-  --api-key dv_live_YOUR_API_KEY
-```
+Create a read-only API key named `edge:<node UUID>` for each node. Use the [edge installer](docs/installer.md) or [RustOps edge guide](RUSTOPS.md#remote-edges).
 
 ### Environment variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DIDVAN_LISTEN` | `0.0.0.0:8443` | Bind IP and port (randomized automatically by `install.sh`) |
+| `DIDVAN_LISTEN` | `0.0.0.0:8443` | Bind IP and port (signed installs use 127.0.0.1:8443) |
 | `DIDVAN_DATABASE_URL` | `sqlite://didvan.db` | SQLite WAL database path |
 | `DIDVAN_MASTER_KEY` | *(dev default — set in prod)* | Passphrase deriving the AES-256-GCM `SecretVault` key |
 | `DIDVAN_PANEL_PATH` | `/` | Optional secret base path prefix (e.g. `/x8k2p9`) |
@@ -179,7 +162,7 @@ crates/didvan-zurvan/   Zurvan Core process supervisor, CLI wrapper (check/docto
 crates/didvan-shared/   Shared domain DTOs with ts-rs TypeScript binding generation
 crates/didvan-agent/    Lightweight authenticated edge node heartbeat daemon
 web/                    Vite 8 + React 19 + TypeScript 7 + Tailwind v4 + motion.dev SPA
-packaging/              systemd units (didvan.service, didvan-agent.service) and random-port install.sh
+packaging/              signed installer, release packaging and legacy systemd units
 logo.png                4K transparent Didvan sentinel emblem
 ```
 

@@ -7,6 +7,12 @@ on:
         description: "New release tag (vMAJOR.MINOR.PATCH or prerelease)"
         required: true
         type: string
+      rustops_run:
+        description: "Successful Didvan RustOps image run ID on this master commit (stable releases)"
+        type: string
+      core_revision:
+        description: "Full Zurvan SHA from that run (stable releases)"
+        type: string
       prerelease:
         description: "Mark draft release as prerelease"
         required: false
@@ -24,6 +30,15 @@ jobs:
   validate:
     runs-on: ubuntu-24.04
     steps:
+      - name: Require an exact pair for stable releases
+        if: ${{ !inputs.prerelease }}
+        env:
+          RUN: ${{ inputs.rustops_run }}
+          CORE: ${{ inputs.core_revision }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$RUN" =~ ^[1-9][0-9]*$ && "$CORE" =~ ^[a-f0-9]{40}$ ]]
       - name: Validate release request
         env:
           GH_TOKEN: ${{ github.token }}
@@ -119,8 +134,62 @@ jobs:
             didvan-linux-${{ matrix.arch }}.tar.gz
             didvan-linux-${{ matrix.arch }}.tar.gz.sha256
 
+  managed:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    if: ${{ !inputs.prerelease && github.repository == 'Zurvan-Core/Didvan' }}
+    environment: managed-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch the exact successful RustOps build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.rustops_run }}
+          CORE: ${{ inputs.core_revision }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" |
+            jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              .head_sha == $sha and .head_repository.full_name == $repo and
+              .head_branch == "master" and .conclusion == "success" and
+              .event == "workflow_dispatch" and .path == ".github/workflows/rustops.yml"'
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n "managed-$GITHUB_SHA-$CORE" -D managed
+      - name: Sign the release manifest and verify against the trusted public key
+        env:
+          PRIVATE: ${{ secrets.DIDVAN_RELEASE_PRIVATE_KEY }}
+          PUBLIC: ${{ vars.DIDVAN_RELEASE_PUBLIC_KEY }}
+          CORE: ${{ inputs.core_revision }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          test -n "$PRIVATE" && test -n "$PUBLIC"
+          printf '%s\n' "$PRIVATE" > "$work/key"
+          printf '%s\n' "$PUBLIC" > "$work/public"
+          unset PRIVATE PUBLIC
+          python3 -B packaging/pair.py sign managed "$GITHUB_SHA" "$CORE" --tag "$TAG" --private-key "$work/key"
+          bash install.sh verify --offline managed --version "$TAG" --key "$work/public"
+          cd managed
+          for file in didvan-install.py didvan-managed-linux-x86_64.tar.gz manifest.json manifest.sig; do
+            sha256sum "$file" > "$file.sha256"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-managed
+          path: managed/
+          if-no-files-found: error
+          compression-level: 0
+
   draft-release:
-    needs: build
+    needs: [build, managed]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (inputs.prerelease || needs.managed.result == 'success') }}
     permissions:
       contents: write
     runs-on: ubuntu-24.04
@@ -151,6 +220,9 @@ jobs:
             didvan-linux-arm64.tar.gz
             SHA256SUMS.txt
           )
+          if [[ "$PRERELEASE" == false ]]; then
+            assets+=(didvan-managed-linux-x86_64.tar.gz didvan-install.py manifest.json manifest.sig)
+          fi
           for file in "${assets[@]}"; do test -s "$file"; done
           gh release create "$TAG" --draft --target "$GITHUB_SHA" \
             --title "Didvan $TAG" --generate-notes --prerelease="$PRERELEASE" "${assets[@]}"
