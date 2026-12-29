@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.1)"
+        description: "New release tag (vMAJOR.MINOR.PATCH or prerelease)"
         required: true
-        default: "v0.1.1"
         type: string
       prerelease:
         description: "Mark draft release as prerelease"
@@ -15,10 +14,36 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate release request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/master ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<<"$refs"; then
+            echo "Tag $TAG already exists. Use a new version." >&2
+            exit 1
+          fi
+
+  verify:
+    needs: validate
+    uses: ./.github/workflows/managed-checks.yml
+
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -32,7 +57,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Install musl toolchain
         run: |
@@ -40,14 +67,14 @@ jobs:
           sudo apt-get install -y musl-tools cmake
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
-          version: 10
+          version: 10.34.10
 
       - name: Build embedded frontend
         run: |
@@ -55,21 +82,21 @@ jobs:
           pnpm --dir web build
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable
+          toolchain: 1.99.1
           targets: ${{ matrix.target }}
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
 
       - name: Build static musl release binaries
         env:
-          RUSTUP_TOOLCHAIN: stable
+          RUSTUP_TOOLCHAIN: 1.99.1
           CC: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo build --release --target ${{ matrix.target }} -p didvan-server -p didvan-agent
+        run: cargo build --locked --release --target ${{ matrix.target }} -p didvan-server -p didvan-agent
 
       - name: Package release archive
         run: |
@@ -84,19 +111,22 @@ jobs:
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: didvan-linux-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
             didvan-linux-${{ matrix.arch }}.tar.gz
             didvan-linux-${{ matrix.arch }}.tar.gz.sha256
 
   draft-release:
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           path: dist
           merge-multiple: true
@@ -105,16 +135,22 @@ jobs:
         run: |
           cd dist
           cat *.sha256 > SHA256SUMS.txt
+          sha256sum --strict -c SHA256SUMS.txt
 
-      - name: Create Draft GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag }}
-          name: Didvan ${{ inputs.tag }}
-          draft: true
-          prerelease: ${{ inputs.prerelease }}
-          generate_release_notes: true
-          files: |
-            dist/didvan-linux-amd64.tar.gz
-            dist/didvan-linux-arm64.tar.gz
-            dist/SHA256SUMS.txt
+      - name: Create a new draft at the tested commit
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          assets=(
+            didvan-linux-amd64.tar.gz
+            didvan-linux-arm64.tar.gz
+            SHA256SUMS.txt
+          )
+          for file in "${assets[@]}"; do test -s "$file"; done
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" \
+            --title "Didvan $TAG" --generate-notes --prerelease="$PRERELEASE" "${assets[@]}"
