@@ -1,4 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::net::IpAddr;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -155,6 +157,9 @@ pub fn synthesize_zurvan_toml(
         write_inbound_section(&mut out, ib, users, bindings);
     }
 
+    let dns_backends = collect_dns_tunnel_backends(inbounds);
+    write_synthesized_dns_ss_backends(&mut out, &dns_backends);
+
     for ob in outbounds {
         let _ = writeln!(out, "\n[[outbounds]]");
         let _ = writeln!(out, "tag = \"{}\"", escape_toml(&ob.tag));
@@ -179,6 +184,8 @@ pub fn synthesize_zurvan_toml(
             let _ = writeln!(out, "path = \"{}\"", escape_toml(&rs.local_path));
         }
     }
+
+    write_dns_tunnel_target_route_rules(&mut out, &dns_backends);
 
     for rule in rules.iter().filter(|r| r.is_enabled) {
         let _ = writeln!(out, "\n[[route.rules]]");
@@ -1027,5 +1034,248 @@ fn append_map_kv(out: &mut String, map: &serde_json::Map<String, Value>) {
             }
             _ => {}
         }
+    }
+}
+
+struct DnsTunnelBackends {
+    /// Internal Shadowsocks backends to synthesize, keyed by `(listen_ip, port)` -> `(method, password)`.
+    ss_inbounds: BTreeMap<(String, u16), (String, String)>,
+    /// Scoped route allow-rules for DNS tunnel inbounds targeting loopback/private `target_addr`,
+    /// keyed by CIDR (`"127.0.0.34/32"`) -> set of DNS tunnel inbound tags.
+    target_route_allows: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn is_loopback_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn collect_dns_tunnel_backends(inbounds: &[InboundRecord]) -> DnsTunnelBackends {
+    let mut ss_inbounds: BTreeMap<(String, u16), (String, String)> = BTreeMap::new();
+    let mut target_route_allows: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for ib in inbounds.iter().filter(|i| i.is_enabled) {
+        if normalize_zurvan_protocol(&ib.protocol) != "dns-tunnel" {
+            continue;
+        }
+        let settings: Value = serde_json::from_str(&ib.settings_json).unwrap_or(Value::Null);
+        let Some(raw_ta) = json_str(&settings, "target_addr") else {
+            continue;
+        };
+        let default_port = settings
+            .get("ss_port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(443);
+        let (host, port) = split_host_port(raw_ta, default_port);
+        if host.is_empty() || port == 0 {
+            continue;
+        }
+
+        if let Ok(ip) = host.parse::<IpAddr>()
+            && is_loopback_or_private_ip(ip)
+        {
+            let cidr = match ip {
+                IpAddr::V4(v4) => format!("{v4}/32"),
+                IpAddr::V6(v6) => format!("{v6}/128"),
+            };
+            target_route_allows
+                .entry(cidr)
+                .or_default()
+                .insert(ib.tag.clone());
+        }
+
+        let backend = json_str(&settings, "backend").unwrap_or("");
+        if !backend.eq_ignore_ascii_case("shadowsocks") && !backend.eq_ignore_ascii_case("ss") {
+            continue;
+        }
+        let Some(password) = json_str(&settings, "ss_password") else {
+            continue;
+        };
+        let method = json_str(&settings, "ss_method").unwrap_or("aes-256-gcm");
+
+        // Skip synthesizing if an explicit enabled inbound already binds this address and port.
+        let already_bound = inbounds.iter().any(|other| {
+            if !other.is_enabled || other.port != port {
+                return false;
+            }
+            let other_listen = other.listen.trim();
+            other_listen.is_empty()
+                || other_listen == "0.0.0.0"
+                || other_listen == "::"
+                || other_listen.eq_ignore_ascii_case(&host)
+        });
+        if !already_bound {
+            ss_inbounds
+                .entry((host, port))
+                .or_insert_with(|| (method.to_owned(), password.to_owned()));
+        }
+    }
+
+    DnsTunnelBackends {
+        ss_inbounds,
+        target_route_allows,
+    }
+}
+
+fn write_synthesized_dns_ss_backends(out: &mut String, backends: &DnsTunnelBackends) {
+    for ((host, port), (method, password)) in &backends.ss_inbounds {
+        let safe_host: String = host
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let _ = writeln!(out, "\n[[inbounds]]");
+        let _ = writeln!(out, "tag = \"didvan-dns-ss-{safe_host}-{port}\"");
+        let _ = writeln!(out, "type = \"shadowsocks\"");
+        let _ = writeln!(out, "listen = \"{}\"", escape_toml(host));
+        let _ = writeln!(out, "listen_port = {port}");
+        let _ = writeln!(out, "sniff = true");
+        let _ = writeln!(out, "sniff_override_destination = true");
+        let _ = writeln!(out, "method = \"{}\"", escape_toml(method));
+        let _ = writeln!(out, "password = \"{}\"", escape_toml(password));
+    }
+}
+
+fn write_dns_tunnel_target_route_rules(out: &mut String, backends: &DnsTunnelBackends) {
+    for (cidr, inbound_tags) in &backends.target_route_allows {
+        if inbound_tags.is_empty() {
+            continue;
+        }
+        let tags: Vec<String> = inbound_tags
+            .iter()
+            .map(|t| format!("\"{}\"", escape_toml(t)))
+            .collect();
+        let _ = writeln!(out, "\n[[route.rules]]");
+        let _ = writeln!(out, "inbound = [{}]", tags.join(", "));
+        let _ = writeln!(out, "ip_cidr = [\"{}\"]", escape_toml(cidr));
+        let _ = writeln!(out, "outbound = \"direct\"");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn sample_inbound(tag: &str, protocol: &str, listen: &str, port: u16, settings_json: &str) -> InboundRecord {
+        let now = Utc::now();
+        InboundRecord {
+            id: Uuid::new_v4(),
+            node_id: Uuid::nil(),
+            tag: tag.to_owned(),
+            remark: tag.to_owned(),
+            protocol: protocol.to_owned(),
+            listen: listen.to_owned(),
+            port,
+            settings_json: settings_json.to_owned(),
+            tls_json: "{}".to_owned(),
+            transport_json: "{}".to_owned(),
+            sniff_enabled: true,
+            sniff_override_destination: false,
+            sniff_protocols_json: "[\"http\",\"tls\"]".to_owned(),
+            sockopt_json: "{}".to_owned(),
+            finalmask_json: "{}".to_owned(),
+            fallbacks_json: "[]".to_owned(),
+            share_address_strategy: "panel_host".to_owned(),
+            share_host_override: None,
+            sub_sort_order: 0,
+            traffic_limit_bytes: 0,
+            traffic_used_bytes: 0,
+            traffic_reset_strategy: "never".to_owned(),
+            expire_at: None,
+            is_enabled: true,
+            allow_all_users: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn synthesizes_dns_tunnel_ss_backend_and_route_allow_before_private_block() {
+        let settings = r#"{"dns_protocol":"dnstt","domain":"t.example.com","target_addr":"127.0.0.34:443","backend":"shadowsocks","ss_method":"aes-256-gcm","ss_password":"secret-pass","ss_port":443}"#;
+        let ib1 = sample_inbound("dns-tunnel-dnstt", "dnstt", "104.234.138.22", 25301, settings);
+        let ib2 = sample_inbound("dns-tunnel-vaydns", "vaydns", "163.5.214.38", 25302, settings);
+
+        let block_private = RoutingRuleRecord {
+            id: Uuid::new_v4(),
+            node_id: Uuid::nil(),
+            priority: 10,
+            name: "Block private destinations".to_owned(),
+            match_json: r#"{"ip_cidr":["127.0.0.0/8"]}"#.to_owned(),
+            outbound_tag: "block".to_owned(),
+            is_enabled: true,
+            created_at: Utc::now(),
+        };
+
+        let toml = synthesize_zurvan_toml(
+            &[ib1, ib2],
+            &[],
+            &[block_private],
+            &[],
+            &default_split_dns(),
+            &[],
+            &[],
+            "http://127.0.0.1:9090",
+            None,
+        );
+
+        // Deduplicated single SS backend inbound
+        assert_eq!(toml.matches("tag = \"didvan-dns-ss-127-0-0-34-443\"").count(), 1);
+        assert!(toml.contains("type = \"shadowsocks\""));
+        assert!(toml.contains("listen = \"127.0.0.34\""));
+        assert!(toml.contains("listen_port = 443"));
+        assert!(toml.contains("method = \"aes-256-gcm\""));
+        assert!(toml.contains("password = \"secret-pass\""));
+
+        // Scoped allow rule emitted BEFORE block-private rule
+        let allow_pos = toml
+            .find("ip_cidr = [\"127.0.0.34/32\"]")
+            .expect("missing 127.0.0.34/32 allow rule");
+        let block_pos = toml
+            .find("ip_cidr = [\"127.0.0.0/8\"]")
+            .expect("missing block private rule");
+        assert!(allow_pos < block_pos, "allow rule must precede private block rule");
+        assert!(toml.contains("inbound = [\"dns-tunnel-dnstt\", \"dns-tunnel-vaydns\"]"));
+    }
+
+    #[test]
+    fn skips_synthesizing_ss_backend_when_explicit_inbound_exists() {
+        let settings = r#"{"dns_protocol":"dnstt","domain":"t.example.com","target_addr":"127.0.0.34:443","backend":"shadowsocks","ss_method":"aes-256-gcm","ss_password":"secret-pass","ss_port":443}"#;
+        let ib1 = sample_inbound("dns-tunnel-dnstt", "dnstt", "104.234.138.22", 25301, settings);
+        let explicit_ss = sample_inbound(
+            "custom-ss",
+            "shadowsocks",
+            "127.0.0.34",
+            443,
+            r#"{"method":"aes-256-gcm","password":"secret-pass"}"#,
+        );
+
+        let toml = synthesize_zurvan_toml(
+            &[ib1, explicit_ss],
+            &[],
+            &[],
+            &[],
+            &default_split_dns(),
+            &[],
+            &[],
+            "http://127.0.0.1:9090",
+            None,
+        );
+
+        assert!(!toml.contains("didvan-dns-ss-127-0-0-34-443"));
+        assert!(toml.contains("tag = \"custom-ss\""));
+        assert!(toml.contains("ip_cidr = [\"127.0.0.34/32\"]"));
     }
 }
