@@ -176,7 +176,7 @@ export function OverviewPage({
             title={isFa ? "نسخه پنل Didvan" : "Didvan Panel Version"}
           >
             <GitBranch className="h-3.5 w-3.5 text-[#007BB5]" strokeWidth={1.75} />
-            <span>{isFa ? `پنل v${versionInfo?.panel_version ?? "0.1.0"}` : `Panel v${versionInfo?.panel_version ?? "0.1.0"}`}</span>
+            <span>{isFa ? `پنل v${versionInfo?.panel_version ?? "0.1.2"}` : `Panel v${versionInfo?.panel_version ?? "0.1.2"}`}</span>
           </a>
           <button
             type="button"

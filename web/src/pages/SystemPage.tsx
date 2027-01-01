@@ -440,7 +440,7 @@ export function SystemPage() {
             <Card className="p-5 max-w-xl space-y-3 font-mono text-xs">
               <div className="flex justify-between py-1.5 border-b border-[#6E6E6E]/20">
                 <span className="text-[#6E6E6E]">{t("Didvan Panel")}</span>
-                <span className="text-[#FDFDFD]">v{version?.didvan_version ?? "0.1.0"}</span>
+                <span className="text-[#FDFDFD]">v{version?.didvan_version ?? "0.1.2"}</span>
               </div>
               <div className="flex justify-between py-1.5 border-b border-[#6E6E6E]/20">
                 <span className="text-[#6E6E6E]">{t("Zurvan Core")}</span>
