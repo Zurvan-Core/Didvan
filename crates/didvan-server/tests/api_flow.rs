@@ -188,7 +188,7 @@ async fn phases_7_to_14_inbounds_certs_routing_synth_and_public_sub() {
                 .header(header::COOKIE, &cookie)
                 .header("x-csrf-token", &login_res.csrf_token)
                 .body(Body::from(
-                    r#"{"tag":"vless-main","protocol":"vless","listen":"0.0.0.0","port":443,"settings_json":"{\"flow\":\"xtls-rprx-vision\"}","tls_json":"{\"server_name\":\"www.cloudflare.com\"}","transport_json":"{}","sniff_enabled":true,"is_enabled":true}"#,
+                    r#"{"tag":"vless-main","protocol":"vless","listen":"0.0.0.0","port":18443,"settings_json":"{\"flow\":\"xtls-rprx-vision\"}","tls_json":"{\"server_name\":\"www.cloudflare.com\"}","transport_json":"{}","sniff_enabled":true,"is_enabled":true}"#,
                 ))
                 .unwrap_or_else(|_| unreachable!()),
         )
@@ -206,7 +206,7 @@ async fn phases_7_to_14_inbounds_certs_routing_synth_and_public_sub() {
                 .header(header::COOKIE, &cookie)
                 .header("x-csrf-token", &login_res.csrf_token)
                 .body(Body::from(
-                    r#"{"tag":"vless-dup","protocol":"vless","listen":"0.0.0.0","port":443,"settings_json":"{}","tls_json":"{}","transport_json":"{}","sniff_enabled":true,"is_enabled":true}"#,
+                    r#"{"tag":"vless-dup","protocol":"vless","listen":"0.0.0.0","port":18443,"settings_json":"{}","tls_json":"{}","transport_json":"{}","sniff_enabled":true,"is_enabled":true}"#,
                 ))
                 .unwrap_or_else(|_| unreachable!()),
         )
